@@ -1,15 +1,18 @@
 use std::{
     collections::HashMap,
     io::{self, Read, SeekFrom},
+    time::Duration,
 };
 
-use futures::TryStreamExt;
+use bytes::Bytes;
+use futures::{stream, TryStreamExt};
 use reqwest::{
     header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
     multipart::Part,
-    Method, StatusCode,
+    Body, Method, RequestBuilder, Response, StatusCode,
 };
 use serde::Deserialize;
+use tokio::sync::watch;
 use tracing::{debug, trace};
 use url::Url;
 
@@ -19,6 +22,8 @@ use crate::{
 };
 
 use super::{PushService, ServiceError};
+
+const UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -75,7 +80,48 @@ pub struct AttachmentDownload<R> {
     pub content_length: Option<u64>,
 }
 
+/// How long an upload may go without a new piece being taken. One can stand
+/// for several hundred KB in buffers, minutes on a slow network.
+const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// A body that tells each time a piece of it is taken to be sent.
+fn upload_body(content: Vec<u8>) -> (Body, watch::Receiver<()>) {
+    let (moved, progress) = watch::channel(());
+    let mut content = Bytes::from(content);
+    let chunks = std::iter::from_fn(move || {
+        if content.is_empty() {
+            return None;
+        }
+        moved.send_replace(());
+        let size = content.len().min(UPLOAD_CHUNK_SIZE);
+        Some(Ok::<_, io::Error>(content.split_to(size)))
+    });
+    (Body::wrap_stream(stream::iter(chunks)), progress)
+}
+
 impl PushService {
+    /// Takes as long as the body from `upload_body` keeps moving.
+    async fn send_upload(
+        &self,
+        request: RequestBuilder,
+        mut progress: watch::Receiver<()>,
+    ) -> Result<Response, ServiceError> {
+        let mut response = self.upload_client.execute(request.build()?);
+        loop {
+            tokio::select! {
+                biased;
+                response = &mut response => return Ok(response?),
+                // Fails once all is taken, which leaves the time to answer.
+                Ok(()) = progress.changed() => {},
+                () = tokio::time::sleep(UPLOAD_STALL_TIMEOUT) => {
+                    return Err(ServiceError::Timeout {
+                        reason: "upload stalled",
+                    });
+                },
+            }
+        }
+    }
+
     pub async fn get_attachment(
         &mut self,
         ptr: &AttachmentPointer,
@@ -328,6 +374,8 @@ impl PushService {
         reader
             .read_to_end(&mut buf)
             .expect("infallible Read instance");
+        let content_length = buf.len() as u64;
+        let (body, progress) = upload_body(buf);
 
         // Amazon S3 expects multipart fields in a very specific order
         // DO NOT CHANGE THIS (or do it, but feel the wrath of the gods)
@@ -342,19 +390,20 @@ impl PushService {
             .text("x-amz-signature", upload_attributes.signature)
             .part(
                 "file",
-                Part::stream(buf)
+                Part::stream_with_length(body, content_length)
                     .mime_str("application/octet-stream")?
                     .file_name(filename),
             );
 
-        let response = self
+        let request = self
             .request(
                 Method::POST,
                 Endpoint::cdn(0, path),
                 HttpAuthOverride::NoOverride,
             )?
-            .multipart(form)
-            .send()
+            .multipart(form);
+        let response = self
+            .send_upload(request, progress)
             .await?
             .error_for_status()?;
 
@@ -392,7 +441,11 @@ impl PushService {
             request = request.header(CONTENT_RANGE, content_range);
         }
 
-        request.body(buf).send().await?.error_for_status()?;
+        request = request.header(CONTENT_LENGTH, buf.len());
+        let (body, progress) = upload_body(buf);
+        self.send_upload(request.body(body), progress)
+            .await?
+            .error_for_status()?;
 
         Ok(AttachmentDigest {
             digest: digester.finalize(),
@@ -446,13 +499,14 @@ impl PushService {
             request = request.header(key, value);
         }
 
-        request
+        request = request
             .header("Tus-Resumable", "1.0.0")
             .header("Upload-Offset", resume_info.content_start)
             .header("Upload-Length", buf.len())
-            .header(CONTENT_TYPE, "application/offset+octet-stream")
-            .body(buf)
-            .send()
+            .header(CONTENT_LENGTH, buf.len())
+            .header(CONTENT_TYPE, "application/offset+octet-stream");
+        let (body, progress) = upload_body(buf);
+        self.send_upload(request.body(body), progress)
             .await?
             .error_for_status()?;
 
@@ -463,5 +517,96 @@ impl PushService {
             incremental_digest: None,
             incremental_mac_chunk_size: 0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpSocket, TcpStream},
+    };
+
+    use super::*;
+    use crate::configuration::SignalServers;
+
+    const STEP: usize = 4 * 1024 * 1024;
+    const LENGTH: usize = 8 * STEP;
+
+    /// A server that takes in little ahead of what it reads.
+    fn listen() -> TcpListener {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(64 * 1024).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        socket.listen(1).unwrap()
+    }
+
+    async fn upload(listener: &TcpListener) -> Result<Response, ServiceError> {
+        let service = PushService::new(SignalServers::Staging, None, "test");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (body, progress) = upload_body(vec![0; LENGTH]);
+        let request = service
+            .upload_client
+            .put(url)
+            .header(CONTENT_LENGTH, LENGTH)
+            .body(body);
+        service.send_upload(request, progress).await
+    }
+
+    async fn read(socket: &mut TcpStream, length: usize) {
+        socket.read_exact(&mut vec![0; length]).await.unwrap();
+        // Lets the client send more, and notice that it did.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    async fn pass(duration: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn an_upload_takes_as_long_as_it_keeps_moving() {
+        let listener = listen();
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            for _ in 0..8 {
+                read(&mut socket, STEP).await;
+                pass(UPLOAD_STALL_TIMEOUT / 2).await;
+            }
+            let response = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+            socket.write_all(response).await.unwrap();
+            socket
+        };
+        let (response, _socket) = tokio::join!(upload(&listener), serve);
+        assert_eq!(response.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_stalls_is_given_up() {
+        let listener = listen();
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read(&mut socket, STEP).await;
+            pass(UPLOAD_STALL_TIMEOUT).await;
+            socket
+        };
+        let (response, _socket) = tokio::join!(upload(&listener), serve);
+        let error = response.unwrap_err();
+        assert!(matches!(error, ServiceError::Timeout { .. }), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_upload_without_an_answer_is_given_up() {
+        let listener = listen();
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read(&mut socket, LENGTH).await;
+            pass(UPLOAD_STALL_TIMEOUT).await;
+            socket
+        };
+        let (response, _socket) = tokio::join!(upload(&listener), serve);
+        let error = response.unwrap_err();
+        assert!(matches!(error, ServiceError::Timeout { .. }), "{error}");
     }
 }

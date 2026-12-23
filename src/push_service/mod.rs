@@ -75,8 +75,13 @@ pub struct PushService {
     cfg: ServiceConfiguration,
     credentials: Option<HttpAuth>,
     client: reqwest::Client,
+    /// Without a read timeout, which would limit a whole upload. See `send_upload`.
+    upload_client: reqwest::Client,
     user_agent: String,
 }
+
+/// How long a download may go without a new piece of it.
+const STALL_TIMEOUT: Duration = Duration::from_secs(65);
 
 /// Makes a retry policy apply to every host.
 struct AnyHost;
@@ -90,6 +95,35 @@ impl PartialEq<&str> for AnyHost {
 fn is_connection_lost(error: &(dyn std::error::Error + 'static)) -> bool {
     let error = error.downcast_ref::<reqwest::Error>();
     error.is_some_and(|error| !error.is_connect())
+}
+
+fn client_builder(
+    cfg: &ServiceConfiguration,
+    user_agent: &str,
+) -> reqwest::ClientBuilder {
+    // The pool's clock stands still during sleep on Linux and macOS, so it can hand out a connection long gone.
+    let retry = reqwest::retry::for_host(AnyHost)
+        .max_retries_per_request(1)
+        .classify_fn(|attempt| {
+            let lost = attempt.error().is_some_and(is_connection_lost);
+            // Anything else may have taken effect.
+            if lost && attempt.method() == Method::GET {
+                attempt.retryable()
+            } else {
+                attempt.success()
+            }
+        });
+
+    reqwest::ClientBuilder::new()
+        .tls_certs_only(cfg.certificate_authorities.iter().map(|ca| {
+            reqwest::Certificate::from_pem(ca.as_bytes()).unwrap()
+        }))
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(user_agent)
+        .http1_only()
+        // Less than the 30 s after which Signal's storage service closes an idle connection.
+        .pool_idle_timeout(Duration::from_secs(20))
+        .retry(retry)
 }
 
 impl PushService {
@@ -106,40 +140,21 @@ impl PushService {
                 rustls::crypto::aws_lc_rs::default_provider().install_default();
         }
 
-        // The pool's clock stands still during sleep on Linux and macOS, so it can hand out a connection long gone.
-        let retry = reqwest::retry::for_host(AnyHost)
-            .max_retries_per_request(1)
-            .classify_fn(|attempt| {
-                let lost = attempt.error().is_some_and(is_connection_lost);
-                // Anything else may have taken effect.
-                if lost && attempt.method() == Method::GET {
-                    attempt.retryable()
-                } else {
-                    attempt.success()
-                }
-            });
-
-        let client = reqwest::ClientBuilder::new()
-            .tls_certs_only(cfg.certificate_authorities.iter().map(|ca| {
-                reqwest::Certificate::from_pem(ca.as_bytes()).unwrap()
-            }))
-            .connect_timeout(Duration::from_secs(10))
-            // Not a total timeout: attachments take as long as they take to transfer.
-            .read_timeout(Duration::from_secs(65))
-            .user_agent(user_agent.as_ref())
-            .http1_only()
-            // Less than the 30 s after which Signal's storage service closes an idle connection.
-            .pool_idle_timeout(Duration::from_secs(20))
-            .retry(retry)
+        let user_agent = user_agent.as_ref();
+        // Counts anew with each piece of an answer, so a download takes as long as it takes.
+        let client = client_builder(&cfg, user_agent)
+            .read_timeout(STALL_TIMEOUT)
             .build()
             .unwrap();
+        let upload_client = client_builder(&cfg, user_agent).build().unwrap();
 
         Self {
             servers: env,
             cfg,
             credentials: credentials.and_then(|c| c.authorization()),
             client,
-            user_agent: user_agent.as_ref().to_owned(),
+            upload_client,
+            user_agent: user_agent.to_owned(),
         }
     }
 
@@ -212,6 +227,7 @@ impl PushService {
             cfg: self.cfg.clone(),
             credentials: None,
             client: self.client.clone(),
+            upload_client: self.upload_client.clone(),
             user_agent: self.user_agent.clone(),
         };
         let (ws, task) = SignalWebSocket::new(
