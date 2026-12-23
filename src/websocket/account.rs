@@ -85,7 +85,7 @@ pub struct AccountAttributes {
 
 // Keep in sync with https://github.com/signalapp/Signal-Server/blob/main/service/src/main/java/org/whispersystems/textsecuregcm/storage/DeviceCapability.java.
 // When updating this, also consider updating LinkCapabilities.
-#[derive(Debug, Serialize, Deserialize, Eq, PartialEq, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Eq, PartialEq, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceCapabilities {
     #[serde(default)]
@@ -95,36 +95,38 @@ pub struct DeviceCapabilities {
     #[serde(default)]
     pub attachment_backfill: bool,
     #[serde(default)]
-    pub spqr: bool,
-    // For some reason, this uses snake case while everything else uses camel case.
-    #[serde(default, rename = "profiles_v2")]
-    pub profiles_v2: bool,
-    #[serde(default)]
     pub username_change_sync_message: bool,
-}
-
-impl Default for DeviceCapabilities {
-    fn default() -> Self {
-        DeviceCapabilities {
-            storage: false,
-            transfer: false,
-            attachment_backfill: false,
-            spqr: true,
-            profiles_v2: false,
-            username_change_sync_message: false,
-        }
-    }
+    // The account has the next three only if all its devices do.
+    /// Shows a quote of a group message in a 1:1 chat (`Quote.group_id`).
+    #[serde(default)]
+    pub reply_privately: bool,
+    /// Follows `SyncMessage.delete_contact`.
+    #[serde(default)]
+    pub contact_delete: bool,
+    /// Follows `GroupContextV2.delete_data`.
+    #[serde(default)]
+    pub admin_remove_and_delete: bool,
 }
 
 #[cfg(test)]
 mod test {
     #[test]
-    fn device_capabilities_serialization_weird_casing() {
+    fn device_capabilities_have_the_names_the_server_knows() {
         let capabilities = super::DeviceCapabilities::default();
-        let json = serde_json::to_string(&capabilities)
+        let json = serde_json::to_value(&capabilities)
             .expect("Serialize capabilities");
-        assert!(json.contains("usernameChangeSyncMessage"));
-        assert!(json.contains("profiles_v2"));
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "storage": false,
+                "transfer": false,
+                "attachmentBackfill": false,
+                "usernameChangeSyncMessage": false,
+                "replyPrivately": false,
+                "contactDelete": false,
+                "adminRemoveAndDelete": false,
+            })
+        );
     }
 }
 
