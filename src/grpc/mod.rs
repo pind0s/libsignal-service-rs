@@ -126,11 +126,15 @@ fn endpoint(
                 .iter()
                 .map(Certificate::from_pem),
         )
-        .domain_name(host);
+        .domain_name(host)
+        // `connect_timeout` covers only TCP.
+        .timeout(Duration::from_secs(10));
     Ok(Endpoint::from_shared(url.to_string())?
         .tls_config(tls)?
         .user_agent(user_agent)?
         .connect_timeout(Duration::from_secs(10))
+        // Up to the start of the answer, so a streamed one may take longer.
+        .timeout(Duration::from_secs(30))
         .http2_keep_alive_interval(Duration::from_secs(30))
         .keep_alive_while_idle(true))
 }
@@ -166,4 +170,53 @@ fn retry_after(status: &Status) -> Option<chrono::Duration> {
         chrono::Duration::seconds(delay.seconds)
             + chrono::Duration::nanoseconds(delay.nanos.into()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use proto::chat::account::{
+        accounts_anonymous_client::AccountsAnonymousClient,
+        LookupUsernameHashRequest,
+    };
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    use super::*;
+    use crate::configuration::SignalServers;
+
+    /// Calls a server that takes the connection but never answers.
+    async fn call_silent_server(scheme: &str) -> Status {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut cfg = ServiceConfiguration::from(SignalServers::Staging);
+        cfg.grpc_url = format!("{scheme}://{address}").parse().unwrap();
+        let channels = GrpcChannels::new(&cfg, None, "test").unwrap();
+
+        let call = tokio::spawn(async move {
+            AccountsAnonymousClient::new(channels.unauthenticated())
+                .lookup_username_hash(LookupUsernameHashRequest::default())
+                .await
+        });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.read_u8().await.unwrap();
+
+        // From here on only time passes, up to the next limit.
+        tokio::time::pause();
+        tokio::time::timeout(Duration::from_secs(40), call)
+            .await
+            .expect("the call is given up")
+            .unwrap()
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn gives_up_on_a_tls_handshake_without_an_answer() {
+        let status = call_silent_server("https").await;
+        assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    }
+
+    #[tokio::test]
+    async fn gives_up_on_a_call_without_an_answer() {
+        let status = call_silent_server("http").await;
+        assert_eq!(status.code(), Code::Cancelled, "{status:?}");
+    }
 }

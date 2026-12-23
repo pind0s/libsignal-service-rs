@@ -25,7 +25,7 @@ const SIGNAL_ROOT_CERTIFICATE_AUTHORITIES: [&str; 2] = [
 #[derive(Clone)]
 pub struct ServiceConfiguration {
     service_url: Url,
-    grpc_url: Url,
+    pub(crate) grpc_url: Url,
     storage_url: Url,
     cdn_urls: HashMap<u32, Url>,
     pub certificate_authorities: Vec<String>,
