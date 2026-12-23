@@ -53,6 +53,8 @@ pub struct OutgoingPushMessages {
     pub timestamp: u64,
     pub messages: Vec<OutgoingPushMessage>,
     pub online: bool,
+    /// Whether to wake the recipient's phone.
+    pub urgent: bool,
 }
 
 /// A message before it is encrypted for each of the recipient's devices.
@@ -63,6 +65,7 @@ pub(crate) struct OutgoingMessage {
     pub(crate) group_id: Option<Vec<u8>>,
     pub(crate) timestamp: u64,
     pub(crate) online: bool,
+    pub(crate) urgent: bool,
 }
 
 pub(crate) enum OutgoingBody {
@@ -94,6 +97,7 @@ impl OutgoingMessage {
             group_id: content.group_id(),
             timestamp,
             online,
+            urgent: content.is_urgent(),
         })
     }
 }
@@ -686,6 +690,7 @@ where
                 timestamp: message.timestamp,
                 messages,
                 online: message.online,
+                urgent: message.urgent,
             };
 
             let send = if recipient == self.local_aci {

@@ -230,6 +230,50 @@ impl crate::proto::Content {
         }
     }
 
+    /// Whether it should wake the recipient's phone, as Signal Desktop says it
+    /// for each kind.
+    pub(crate) fn is_urgent(&self) -> bool {
+        use crate::proto::{
+            call_message::opaque::Urgency, content::Content,
+            sync_message::request,
+        };
+
+        match &self.content {
+            Some(Content::DataMessage(message)) => {
+                let silent_flags = DataMessageFlags::ExpirationTimerUpdate
+                    as u32
+                    | DataMessageFlags::ProfileKeyUpdate as u32;
+                let changes_group = message
+                    .group_v2
+                    .as_ref()
+                    .is_some_and(|group| group.group_change.is_some());
+                message.flags() & silent_flags == 0 && !changes_group
+            },
+            Some(Content::EditMessage(_)) => true,
+            Some(Content::SyncMessage(message)) => match &message.content {
+                Some(sync_message::Content::Request(request)) => matches!(
+                    request.r#type(),
+                    request::Type::Contacts | request::Type::Keys
+                ),
+                Some(
+                    sync_message::Content::Contacts(_)
+                    | sync_message::Content::Keys(_)
+                    | sync_message::Content::AttachmentBackfillRequest(_)
+                    | sync_message::Content::AttachmentBackfillResponse(_),
+                ) => true,
+                _ => !message.read.is_empty(),
+            },
+            Some(Content::CallMessage(message)) => {
+                let handle_now =
+                    message.opaque.as_ref().is_some_and(|opaque| {
+                        opaque.urgency() == Urgency::HandleImmediately
+                    });
+                message.offer.is_some() || handle_now
+            },
+            _ => false,
+        }
+    }
+
     /// The ID of the group it is for, if any.
     pub(crate) fn group_id(&self) -> Option<Vec<u8>> {
         use crate::proto::content::Content;
@@ -308,3 +352,50 @@ impl_from_for_sync_message!(DeviceNameChange);
 impl_from_for_sync_message!(AttachmentBackfillRequest);
 impl_from_for_sync_message!(AttachmentBackfillResponse);
 impl_from_for_sync_message!(UsernameChange);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::sync_message::{request, Read, Request, Sent};
+
+    #[test]
+    fn only_what_shows_and_what_the_phone_has_to_act_on_is_urgent() {
+        let urgent = |body: ContentBody| body.into_proto().is_urgent();
+        let sync = |content| SyncMessage {
+            content: Some(content),
+            ..Default::default()
+        };
+        let ask = |what: request::Type| {
+            let r#type = Some(what.into());
+            sync(sync_message::Content::Request(Request { r#type }))
+        };
+        assert!(urgent(DataMessage::default().into()));
+        assert!(urgent(EditMessage::default().into()));
+        assert!(urgent(ask(request::Type::Keys).into()));
+        let read = SyncMessage {
+            read: vec![Read::default()],
+            ..Default::default()
+        };
+        assert!(urgent(read.into()));
+
+        let new_timer = DataMessage {
+            flags: Some(DataMessageFlags::ExpirationTimerUpdate as u32),
+            ..Default::default()
+        };
+        assert!(!urgent(new_timer.into()));
+        let group_change = GroupContextV2 {
+            group_change: Some(vec![1]),
+            ..Default::default()
+        };
+        let group_change = DataMessage {
+            group_v2: Some(group_change),
+            ..Default::default()
+        };
+        assert!(!urgent(group_change.into()));
+        assert!(!urgent(ReceiptMessage::default().into()));
+        assert!(!urgent(TypingMessage::default().into()));
+        assert!(!urgent(ask(request::Type::Configuration).into()));
+        let transcript = sync(sync_message::Content::Sent(Sent::default()));
+        assert!(!urgent(transcript.into()));
+    }
+}

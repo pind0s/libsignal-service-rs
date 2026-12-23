@@ -27,12 +27,13 @@ impl<C: WebSocketType> SignalWebSocket<C> {
         &mut self,
         messages: OutgoingPushMessages,
     ) -> Result<SendMessageResponse, ServiceError> {
+        let urgent = messages.urgent;
         let (destination, ephemeral, messages) = messages.into_parts()?;
         let response = MessagesClient::new(self.grpc.authenticated()?)
             .send_message(SendAuthenticatedSenderMessageRequest {
                 destination: Some(destination.into()),
                 ephemeral,
-                urgent: true,
+                urgent,
                 messages: Some(messages),
             })
             .await?
@@ -45,10 +46,11 @@ impl<C: WebSocketType> SignalWebSocket<C> {
         &mut self,
         messages: OutgoingPushMessages,
     ) -> Result<SendMessageResponse, ServiceError> {
+        let urgent = messages.urgent;
         let (_destination, _ephemeral, messages) = messages.into_parts()?;
         let response = MessagesClient::new(self.grpc.authenticated()?)
             .send_sync_message(SendSyncMessageRequest {
-                urgent: true,
+                urgent,
                 messages: Some(messages),
             })
             .await?
@@ -63,6 +65,7 @@ impl<C: WebSocketType> SignalWebSocket<C> {
     ) -> Result<SendMessageResponse, ServiceError> {
         use send_message_response::Response;
 
+        let urgent = messages.urgent;
         let (destination, ephemeral, messages) = messages.into_parts()?;
         let response =
             MessagesAnonymousClient::new(self.grpc.unauthenticated())
@@ -70,7 +73,7 @@ impl<C: WebSocketType> SignalWebSocket<C> {
                     SendSealedSenderMessageRequest {
                         destination: Some(destination.into()),
                         ephemeral,
-                        urgent: true,
+                        urgent,
                         messages: Some(messages),
                         authorization: Some(
                             send_sealed_sender_message_request::Authorization::UnidentifiedAccessKey(
@@ -178,6 +181,7 @@ impl OutgoingPushMessages {
             timestamp,
             messages,
             online,
+            urgent: _,
         } = self;
         let messages = messages
             .into_iter()
