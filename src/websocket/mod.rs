@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use std::future::Future;
@@ -12,7 +13,7 @@ use futures::prelude::*;
 use futures::stream::FuturesUnordered;
 use reqwest::Method;
 use reqwest_websocket::WebSocket;
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 use tracing::debug;
 
 use crate::configuration::SignalServers;
@@ -239,36 +240,14 @@ impl SignalWebSocketProcess {
             Instant::now() + push_service::KEEPALIVE_TIMEOUT_SECONDS,
             push_service::KEEPALIVE_TIMEOUT_SECONDS,
         );
+        // By default, ticks missed in a stall come all at once, with no time for an answer in between.
+        ka_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // The answer to a keepalive can wait behind a lot of messages.
+        let mut heard_since_tick = false;
 
         loop {
-            futures::select! {
-                _ = ka_interval.tick().fuse() => {
-                    use prost::Message;
-                    if !self.outgoing_keep_alive_set.is_empty() {
-                        tracing::warn!("Websocket will be closed due to failed keepalives.");
-                        if let Err(e) = self.ws.close(reqwest_websocket::CloseCode::Away, None).await {
-                            tracing::debug!("Could not close WebSocket: {:?}", e);
-                        }
-                        self.outgoing_keep_alive_set.clear();
-                        break;
-                    }
-                    tracing::debug!("sending keep-alive");
-                    let request = WebSocketRequestMessage::new(Method::GET)
-                        .id(self.next_request_id())
-                        .path(&self.keep_alive_path)
-                        .build();
-                    self.outgoing_keep_alive_set.insert(request.id.unwrap());
-                    let msg = WebSocketMessage {
-                        r#type: Some(web_socket_message::Type::Request.into()),
-                        request: Some(request),
-                        ..Default::default()
-                    };
-                    let buffer = msg.encode_to_vec();
-                    if let Err(e) = self.ws.send(reqwest_websocket::Message::Binary(buffer.into())).await {
-                        tracing::info!("Websocket sink has closed: {:?}.", e);
-                        break;
-                    };
-                },
+            // The tick is last: the answer it checks for may still wait to be read.
+            futures::select_biased! {
                 // Process requests from the application, forward them to Signal
                 x = self.requests.next() => {
                     match x {
@@ -309,6 +288,7 @@ impl SignalWebSocketProcess {
                 // Incoming websocket message
                 web_socket_item = self.ws.next().fuse() => {
                     use reqwest_websocket::Message;
+                    heard_since_tick = true;
                     match web_socket_item {
                         Some(Ok(Message::Close { code, reason })) => {
                             tracing::warn!(%code, reason, "websocket closed");
@@ -357,6 +337,34 @@ impl SignalWebSocketProcess {
                         }
                     }
                 }
+                _ = ka_interval.tick().fuse() => {
+                    use prost::Message;
+                    let heard = mem::take(&mut heard_since_tick);
+                    if !heard && !self.outgoing_keep_alive_set.is_empty() {
+                        tracing::warn!("Websocket will be closed due to failed keepalives.");
+                        if let Err(e) = self.ws.close(reqwest_websocket::CloseCode::Away, None).await {
+                            tracing::debug!("Could not close WebSocket: {:?}", e);
+                        }
+                        self.outgoing_keep_alive_set.clear();
+                        break;
+                    }
+                    tracing::debug!("sending keep-alive");
+                    let request = WebSocketRequestMessage::new(Method::GET)
+                        .id(self.next_request_id())
+                        .path(&self.keep_alive_path)
+                        .build();
+                    self.outgoing_keep_alive_set.insert(request.id.unwrap());
+                    let msg = WebSocketMessage {
+                        r#type: Some(web_socket_message::Type::Request.into()),
+                        request: Some(request),
+                        ..Default::default()
+                    };
+                    let buffer = msg.encode_to_vec();
+                    if let Err(e) = self.ws.send(reqwest_websocket::Message::Binary(buffer.into())).await {
+                        tracing::info!("Websocket sink has closed: {:?}.", e);
+                        break;
+                    };
+                },
             }
         }
         Ok(())
@@ -494,5 +502,138 @@ impl WebSocketResponseMessage {
             .as_ref()
             .ok_or(ServiceError::UnsupportedContent)
             .and_then(|b| serde_json::from_slice(b).map_err(Into::into))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use async_tungstenite::{
+        tokio::{accept_async, TokioAdapter},
+        tungstenite, WebSocketStream,
+    };
+    use prost::Message;
+    use reqwest_websocket::Upgrade;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    type ServerSocket = WebSocketStream<TokioAdapter<TcpStream>>;
+
+    async fn connect() -> (SignalWebSocket<Unidentified>, ServerSocket) {
+        let push_service =
+            PushService::new(SignalServers::Staging, None, "test");
+        let grpc =
+            GrpcChannels::new(&SignalServers::Staging.into(), None, "test")
+                .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accept = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            accept_async(stream).await.unwrap()
+        };
+        let open = async {
+            let request = reqwest::Client::new().get(url).upgrade();
+            let response = request.send().await.unwrap();
+            response.into_websocket().await.unwrap()
+        };
+        let (server, ws) = tokio::join!(accept, open);
+
+        let (ws, process) = SignalWebSocket::new(
+            ws,
+            grpc,
+            "/v1/keepalive".to_owned(),
+            push_service,
+        );
+        tokio::spawn(process);
+        tokio::task::yield_now().await;
+        (ws, server)
+    }
+
+    /// No task runs for this long, while the network goes on.
+    async fn stall(duration: Duration) {
+        std::thread::sleep(Duration::from_millis(20));
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+    }
+
+    async fn next_request(server: &mut ServerSocket) -> u64 {
+        let message = server.next().await.unwrap().unwrap();
+        let tungstenite::Message::Binary(frame) = message else {
+            panic!("expected a request, got {message:?}");
+        };
+        let request = WebSocketMessage::decode(frame).unwrap().request;
+        request.unwrap().id.unwrap()
+    }
+
+    async fn answer(server: &mut ServerSocket, id: u64) {
+        let message = WebSocketMessage {
+            r#type: Some(web_socket_message::Type::Response.into()),
+            response: Some(WebSocketResponseMessage {
+                id: Some(id),
+                status: Some(200),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let frame = message.encode_to_vec().into();
+        server
+            .send(tungstenite::Message::Binary(frame))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_healthy_socket_stays_open_after_long_stalls() {
+        let (_ws, mut server) = connect().await;
+        for _ in 0..3 {
+            stall(3 * push_service::KEEPALIVE_TIMEOUT_SECONDS).await;
+            let keep_alive = next_request(&mut server).await;
+            answer(&mut server, keep_alive).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_waits_to_be_read_counts() {
+        let (_ws, mut server) = connect().await;
+        // Often enough that no lucky order of events passes.
+        for _ in 0..20 {
+            stall(push_service::KEEPALIVE_TIMEOUT_SECONDS).await;
+            let keep_alive = next_request(&mut server).await;
+            answer(&mut server, keep_alive).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_socket_stays_open_while_an_answer_is_on_its_way() {
+        let (ws, mut server) = connect().await;
+        for _ in 0..3 {
+            stall(push_service::KEEPALIVE_TIMEOUT_SECONDS).await;
+            next_request(&mut server).await;
+            server
+                .send(tungstenite::Message::Text("busy".into()))
+                .await
+                .unwrap();
+        }
+        assert!(!ws.is_closed());
+    }
+
+    #[tokio::test]
+    async fn requests_fail_once_the_server_is_gone() {
+        let (mut ws, mut server) = connect().await;
+        let request = WebSocketRequestMessage::new(Method::GET).build();
+        let response = tokio::spawn(ws.request(request));
+        next_request(&mut server).await;
+
+        stall(push_service::KEEPALIVE_TIMEOUT_SECONDS).await;
+        next_request(&mut server).await;
+        stall(push_service::KEEPALIVE_TIMEOUT_SECONDS).await;
+
+        let error = response.await.unwrap().unwrap_err();
+        assert!(matches!(error, ServiceError::WsClosing { .. }), "{error}");
+        assert!(ws.is_closed());
     }
 }
