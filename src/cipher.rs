@@ -413,7 +413,14 @@ where
         };
         strip_padding(&mut data)?;
 
-        let message = crate::proto::Content::decode(data.as_slice())?;
+        let mut message = crate::proto::Content::decode(data.as_slice())?;
+        let was_plaintext =
+            received.message_type == CiphertextMessageType::Plaintext;
+        if was_plaintext {
+            // Anyone could have written these.
+            message.sender_key_distribution_message = None;
+            message.pni_signature_message = None;
+        }
         let pni_verified = if let Some(msg) = &message.pni_signature_message {
             self.verify_pni_signature(
                 received.sender,
@@ -432,8 +439,7 @@ where
             server_timestamp: server_timestamp?,
             needs_receipt: unidentified_sender && source_service_id.is_none(),
             unidentified_sender,
-            was_plaintext: received.message_type
-                == CiphertextMessageType::Plaintext,
+            was_plaintext,
             server_guid,
             pni_verified,
         };
@@ -782,6 +788,11 @@ pub async fn get_preferred_protocol_address<S: SessionStore>(
 
 #[cfg(test)]
 mod tests {
+    use libsignal_protocol::{
+        create_sender_key_distribution_message, IdentityKeyPair,
+        IdentityKeyStore,
+    };
+    use uuid::Uuid;
     use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 
     use super::*;
@@ -949,6 +960,87 @@ mod tests {
         let group = GroupSecretParams::derive_from_master_key(master_key);
         assert_eq!(failure.group_id, Some(group.get_group_identifier().into()));
         assert_eq!(failure.content_hint, ContentHint::Resendable);
+    }
+
+    #[tokio::test]
+    async fn only_encrypted_messages_bring_sender_keys_and_pni_signatures() {
+        let (mut alice, mut bob) = Person::two_with_a_session().await;
+        let distribution_id = Uuid::from_u128(1);
+        let sender_key = create_sender_key_distribution_message(
+            &alice.address,
+            distribution_id,
+            &mut alice.store,
+            &mut rng(),
+        )
+        .await
+        .unwrap();
+        let pni = Pni::from(Uuid::from_u128(2));
+        let pni_identity = IdentityKeyPair::generate(&mut rng());
+        bob.store
+            .save_identity(
+                &pni.to_protocol_address(*DEFAULT_DEVICE_ID).unwrap(),
+                pni_identity.identity_key(),
+            )
+            .await
+            .unwrap();
+        let signature = pni_identity
+            .sign_alternate_identity(
+                alice.bundle.identity_key().unwrap(),
+                &mut rng(),
+            )
+            .unwrap();
+        let request = DecryptionErrorMessage::for_original(
+            &[],
+            CiphertextMessageType::SenderKey,
+            Timestamp::from_epoch_millis(1),
+            1,
+        )
+        .unwrap();
+        let content = crate::proto::Content {
+            content: Some(
+                crate::proto::content::Content::DecryptionErrorMessage(
+                    request.serialized().to_vec(),
+                ),
+            ),
+            sender_key_distribution_message: Some(
+                sender_key.serialized().to_vec(),
+            ),
+            pni_signature_message: Some(PniSignatureMessage {
+                pni: Some(pni.service_id_binary()),
+                signature: Some(signature.into()),
+            }),
+        };
+        // libsignal's marks around an unencrypted message.
+        let mut plaintext = vec![0xc0];
+        plaintext.extend(content.encode_to_vec());
+        plaintext.push(0x80);
+        let unencrypted = OutgoingMessage {
+            body: OutgoingBody::RetryRequest(
+                PlaintextContent::try_from(&plaintext[..]).unwrap(),
+            ),
+            ..OutgoingMessage::new(&content, 1, false).unwrap()
+        };
+        let encrypted = OutgoingMessage {
+            body: OutgoingBody::Content(content.encode_to_vec()),
+            ..OutgoingMessage::new(&content, 1, false).unwrap()
+        };
+
+        for (message, sealed, taken) in [
+            (&unencrypted, false, false),
+            (&unencrypted, true, false),
+            (&encrypted, false, true),
+        ] {
+            let envelope = alice.send(&bob, message, sealed).await;
+            let opened = bob.cipher.open_envelope(envelope, &mut rng()).await;
+            let metadata = opened.unwrap().unwrap().metadata;
+            let sender_key = bob
+                .store
+                .load_sender_key(&alice.address, distribution_id)
+                .await
+                .unwrap();
+            assert_eq!(metadata.pni_verified, taken.then_some(pni));
+            assert_eq!(sender_key.is_some(), taken);
+        }
     }
 
     #[tokio::test]
