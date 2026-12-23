@@ -352,6 +352,7 @@ impl_from_for_sync_message!(DeviceNameChange);
 impl_from_for_sync_message!(AttachmentBackfillRequest);
 impl_from_for_sync_message!(AttachmentBackfillResponse);
 impl_from_for_sync_message!(UsernameChange);
+impl_from_for_sync_message!(DeleteContact);
 
 #[cfg(test)]
 mod tests {

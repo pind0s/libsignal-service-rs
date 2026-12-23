@@ -759,7 +759,7 @@ impl GroupOperations {
 
         let terminate_group = terminate_group.into_iter().map(|_m| {
             // The *presence* of the field signifies termination.
-            // TerminateGroupAction is a unit struct.
+            // The server clears `clear_membership` from signed changes.
             Ok(GroupChange::TerminateGroup)
         });
 

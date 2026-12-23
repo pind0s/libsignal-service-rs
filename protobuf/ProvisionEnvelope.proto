@@ -1,0 +1,10 @@
+// Signal's apps now take this from libsignal, so update-protos.sh no longer brings it.
+
+syntax = "proto2";
+
+package signalservice;
+
+message ProvisionEnvelope {
+  optional bytes publicKey = 1;
+  optional bytes body = 2; // Encrypted ProvisionMessage
+}
