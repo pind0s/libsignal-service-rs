@@ -78,6 +78,20 @@ pub struct PushService {
     user_agent: String,
 }
 
+/// Makes a retry policy apply to every host.
+struct AnyHost;
+
+impl PartialEq<&str> for AnyHost {
+    fn eq(&self, _host: &&str) -> bool {
+        true
+    }
+}
+
+fn is_connection_lost(error: &(dyn std::error::Error + 'static)) -> bool {
+    let error = error.downcast_ref::<reqwest::Error>();
+    error.is_some_and(|error| !error.is_connect())
+}
+
 impl PushService {
     pub fn new(
         env: SignalServers,
@@ -92,6 +106,19 @@ impl PushService {
                 rustls::crypto::aws_lc_rs::default_provider().install_default();
         }
 
+        // The pool's clock stands still during sleep on Linux and macOS, so it can hand out a connection long gone.
+        let retry = reqwest::retry::for_host(AnyHost)
+            .max_retries_per_request(1)
+            .classify_fn(|attempt| {
+                let lost = attempt.error().is_some_and(is_connection_lost);
+                // Anything else may have taken effect.
+                if lost && attempt.method() == Method::GET {
+                    attempt.retryable()
+                } else {
+                    attempt.success()
+                }
+            });
+
         let client = reqwest::ClientBuilder::new()
             .tls_certs_only(cfg.certificate_authorities.iter().map(|ca| {
                 reqwest::Certificate::from_pem(ca.as_bytes()).unwrap()
@@ -103,6 +130,7 @@ impl PushService {
             .http1_only()
             // Less than the 30 s after which Signal's storage service closes an idle connection.
             .pool_idle_timeout(Duration::from_secs(20))
+            .retry(retry)
             .build()
             .unwrap();
 
@@ -364,6 +392,36 @@ pub(crate) mod protobuf {
 mod tests {
     use crate::configuration::SignalServers;
     use bytes::{Buf, Bytes};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// A server that closes each connection as soon as a second request comes in on it.
+    async fn closing_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+                let response = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                socket.write_all(response).await.unwrap();
+                assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn only_a_get_is_sent_again_on_a_new_connection() {
+        let url = closing_server().await;
+        let service =
+            super::PushService::new(SignalServers::Staging, None, "test");
+        let client = service.client;
+        client.get(&url).send().await.unwrap();
+        client.get(&url).send().await.unwrap();
+        client.patch(&url).send().await.unwrap_err();
+    }
 
     #[test]
     fn create_clients() {
