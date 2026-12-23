@@ -1,14 +1,16 @@
+use std::time::SystemTime;
+
 use async_trait::async_trait;
 use libsignal_core::DeviceId;
 use libsignal_protocol::{
-    ProtocolAddress, ServiceId, SessionStore, SignalProtocolError,
+    ProtocolAddress, ServiceId, SessionStore, SessionUsabilityRequirements,
+    SignalProtocolError,
 };
 
 use crate::{content::ServiceError, push_service::DEFAULT_DEVICE_ID};
 
-/// This is additional functions required to handle
-/// session deletion. It might be a candidate for inclusion into
-/// the bigger `SessionStore` trait.
+/// Additional functions required to handle sessions. They might be candidates
+/// for inclusion into the bigger `SessionStore` trait.
 #[async_trait(?Send)]
 pub trait SessionStoreExt: SessionStore {
     /// Get the IDs of all known sub devices with active sessions for a recipient.
@@ -34,21 +36,32 @@ pub trait SessionStoreExt: SessionStore {
         address: &ServiceId,
     ) -> Result<usize, SignalProtocolError>;
 
-    /// Remove a session record for a recipient ID + device ID tuple.
-    async fn delete_service_addr_device_session(
+    /// Whether there is a session to encrypt on. A record can be without one:
+    /// its archived sessions only open messages.
+    async fn has_usable_session(
         &self,
         address: &ProtocolAddress,
-    ) -> Result<usize, SignalProtocolError> {
-        let mut count = 0;
-        match self.delete_session(address).await {
-            Ok(()) => {
-                count += 1;
-            },
-            Err(SignalProtocolError::SessionNotFound(_)) => (),
-            Err(e) => return Err(e),
-        }
+    ) -> Result<bool, SignalProtocolError> {
+        let Some(record) = self.load_session(address).await? else {
+            return Ok(false);
+        };
+        record.has_usable_sender_chain(
+            SystemTime::now(),
+            SessionUsabilityRequirements::NotStale,
+        )
+    }
 
-        Ok(count)
+    /// Stop encrypting on the current session, but keep it for messages that
+    /// are still on their way.
+    async fn archive_session(
+        &mut self,
+        address: &ProtocolAddress,
+    ) -> Result<(), SignalProtocolError> {
+        let Some(mut record) = self.load_session(address).await? else {
+            return Ok(());
+        };
+        record.archive_current_state()?;
+        self.store_session(address, &record).await
     }
 
     async fn compute_safety_number(

@@ -5,11 +5,12 @@ use base64::prelude::*;
 use libsignal_core::ServiceIdKind;
 use libsignal_protocol::{
     group_decrypt, message_decrypt_prekey, message_decrypt_signal,
-    message_encrypt, process_sender_key_distribution_message,
-    sealed_sender_decrypt_to_usmc, sealed_sender_encrypt,
-    CiphertextMessageType, DeviceId, IdentityKeyStore, KyberPreKeyStore,
-    PlaintextContent, Pni, PreKeySignalMessage, PreKeyStore, ProtocolAddress,
-    ProtocolStore, PublicKey, SealedSenderDecryptionResult, SenderCertificate,
+    message_encrypt, process_prekey_bundle,
+    process_sender_key_distribution_message, sealed_sender_decrypt_to_usmc,
+    sealed_sender_encrypt, CiphertextMessageType, DeviceId, IdentityKeyStore,
+    KyberPreKeyStore, PlaintextContent, Pni, PreKeyBundle, PreKeySignalMessage,
+    PreKeyStore, ProtocolAddress, ProtocolStore, PublicKey,
+    SealedSenderDecryptionResult, SenderCertificate,
     SenderKeyDistributionMessage, SenderKeyStore, ServiceId, SessionNotFound,
     SessionStore, SessionUsabilityRequirements, SignalMessage,
     SignalProtocolError, SignedPreKeyStore, Timestamp,
@@ -392,20 +393,7 @@ where
                 .await?
                 .plaintext;
 
-                let session_record = self
-                    .protocol_store
-                    .load_session(&sender)
-                    .await?
-                    .ok_or_else(|| {
-                        SignalProtocolError::SessionNotFound(
-                            SessionNotFound::new(sender, "decrypt"),
-                        )
-                    })?;
-
-                strip_padding_version(
-                    session_record.session_version()?,
-                    &mut data,
-                )?;
+                strip_padding(&mut data)?;
                 DecryptedPayload {
                     data,
                     sender: source_service_id,
@@ -453,24 +441,9 @@ where
                     &mut self.protocol_store.clone(),
                     csprng,
                 )
-                .await?
-                .as_slice()
-                .to_vec();
+                .await?;
 
-                let session_record = self
-                    .protocol_store
-                    .load_session(&sender)
-                    .await?
-                    .ok_or_else(|| {
-                        SignalProtocolError::SessionNotFound(
-                            SessionNotFound::new(sender, "decrypt"),
-                        )
-                    })?;
-
-                strip_padding_version(
-                    session_record.session_version()?,
-                    &mut data,
-                )?;
+                strip_padding(&mut data)?;
                 DecryptedPayload {
                     data,
                     sender: source_service_id,
@@ -567,6 +540,36 @@ where
             pni_verified,
         };
         Ok(Plaintext { metadata, message })
+    }
+
+    /// Starts sessions with the recipient's devices, except where there is a
+    /// usable one: a message of theirs may have started it while we were
+    /// waiting for the bundles. One of ours in its place could leave each side
+    /// encrypting on a session that the other has archived.
+    pub(crate) async fn start_sessions(
+        &mut self,
+        recipient: &ServiceId,
+        pre_keys: &[PreKeyBundle],
+    ) -> Result<(), SignalProtocolError> {
+        for bundle in pre_keys {
+            let address = recipient.to_protocol_address(bundle.device_id()?);
+            if address == self.local_address
+                || self.protocol_store.has_usable_session(&address).await?
+            {
+                continue;
+            }
+            process_prekey_bundle(
+                &address,
+                &self.local_address,
+                &mut self.protocol_store.clone(),
+                &mut self.protocol_store,
+                bundle,
+                SystemTime::now(),
+                &mut rng(),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     #[tracing::instrument(
@@ -693,23 +696,6 @@ fn add_padding(version: u32, contents: &[u8]) -> Result<Vec<u8>, ServiceError> {
         buffer[..message_length].copy_from_slice(contents);
         Iso7816::raw_pad(&mut buffer, message_length);
         Ok(buffer)
-    }
-}
-
-#[expect(clippy::comparison_chain)]
-fn strip_padding_version(
-    version: u32,
-    contents: &mut Vec<u8>,
-) -> Result<(), ServiceError> {
-    if version < 2 {
-        Err(ServiceError::InvalidFrame {
-            reason: "unknown version",
-        })
-    } else if version == 2 {
-        Ok(())
-    } else {
-        strip_padding(contents)?;
-        Ok(())
     }
 }
 
@@ -919,4 +905,97 @@ async fn sealed_sender_decrypt_with_validated_usmc(
         device_id: usmc.sender()?.sender_device_id()?,
         message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_people::Person;
+
+    /// Two people who each encrypt on a session that the other has archived:
+    /// Bob started his although Alice's had arrived.
+    async fn crossed() -> (Person, Person) {
+        // Which session wins depends on the random keys, so this can take a few
+        // tries.
+        loop {
+            let (mut alice, mut bob) =
+                (Person::new().await, Person::new().await);
+            alice.start_session(&bob).await;
+            let hello = alice.write(&bob, "hello").await;
+            bob.read(hello).await.unwrap();
+            process_prekey_bundle(
+                &alice.address,
+                &bob.address,
+                &mut bob.store.clone(),
+                &mut bob.store.clone(),
+                &alice.bundle,
+                SystemTime::now(),
+                &mut rng(),
+            )
+            .await
+            .unwrap();
+            let reply = bob.write(&alice, "hello").await;
+            alice.read(reply).await.unwrap();
+
+            let (hers, his) =
+                (alice.session(&bob).await, bob.session(&alice).await);
+            if hers.alice_base_key().unwrap() != his.alice_base_key().unwrap() {
+                return (alice, bob);
+            }
+        }
+    }
+
+    /// libsignal ends that by archiving the current session of one of them,
+    /// whose record is then without one.
+    #[tokio::test]
+    async fn no_message_is_lost_when_a_record_has_no_current_session() {
+        let (mut stuck, mut other) = crossed().await;
+        for _ in 0..20 {
+            let message = other.write(&stuck, "hi").await;
+            assert_eq!(stuck.read(message).await.unwrap(), "hi");
+            std::mem::swap(&mut stuck, &mut other);
+            if !other.has_usable_session(&stuck).await {
+                std::mem::swap(&mut stuck, &mut other);
+                break;
+            }
+        }
+        assert!(!stuck.has_usable_session(&other).await);
+
+        let on_its_way = other.write(&stuck, "on the old session").await;
+        stuck.start_session(&other).await;
+        let message = stuck.write(&other, "on a new session").await;
+        assert_eq!(other.read(message).await.unwrap(), "on a new session");
+        assert_eq!(stuck.read(on_its_way).await.unwrap(), "on the old session");
+    }
+
+    #[tokio::test]
+    async fn an_archived_session_still_opens_what_was_written_to_it() {
+        let (mut alice, mut bob) = (Person::new().await, Person::new().await);
+        alice.start_session(&bob).await;
+        let hello = alice.write(&bob, "hello").await;
+        bob.read(hello).await.unwrap();
+        let on_its_way = bob.write(&alice, "on its way").await;
+
+        alice.store.archive_session(&bob.address).await.unwrap();
+
+        assert!(!alice.has_usable_session(&bob).await);
+        assert_eq!(alice.read(on_its_way).await.unwrap(), "on its way");
+    }
+
+    #[tokio::test]
+    async fn their_session_stays_when_it_came_before_the_bundle() {
+        let (mut alice, mut bob) = (Person::new().await, Person::new().await);
+        alice.start_session(&bob).await;
+        let hello = alice.write(&bob, "hello").await;
+        bob.read(hello).await.unwrap();
+        let before = bob.session(&alice).await;
+
+        bob.start_session(&alice).await;
+
+        let after = bob.session(&alice).await;
+        assert_eq!(
+            before.alice_base_key().unwrap(),
+            after.alice_base_key().unwrap()
+        );
+    }
 }

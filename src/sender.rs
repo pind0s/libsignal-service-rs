@@ -1,11 +1,10 @@
-use std::{collections::HashSet, time::SystemTime};
+use std::time::SystemTime;
 
 use chrono::prelude::*;
 use libsignal_core::{curve::CurveError, InvalidDeviceId};
 use libsignal_protocol::{
-    process_prekey_bundle, Aci, DeviceId, IdentityKey, IdentityKeyPair, Pni,
-    ProtocolStore, SenderCertificate, SenderKeyStore, ServiceId,
-    SessionNotFound, SignalProtocolError,
+    Aci, DeviceId, IdentityKey, IdentityKeyPair, Pni, ProtocolStore,
+    SenderCertificate, SenderKeyStore, ServiceId, SignalProtocolError,
 };
 use rand::{rng, CryptoRng, Rng};
 use tracing::{debug, error, info, trace, warn};
@@ -14,7 +13,7 @@ use uuid::Uuid;
 use zkgroup::GROUP_IDENTIFIER_LEN;
 
 use crate::{
-    cipher::{get_preferred_protocol_address, ServiceCipher},
+    cipher::ServiceCipher,
     content::ContentBody,
     proto::{
         attachment_pointer::{
@@ -340,13 +339,31 @@ where
     /// - If we are a secondary linked device, return true
     async fn is_multi_device(&self) -> bool {
         if self.device_id == *DEFAULT_DEVICE_ID {
-            self.protocol_store
-                .get_sub_device_sessions(&self.local_aci.into())
+            self.usable_sub_devices(&self.local_aci.into())
                 .await
                 .is_ok_and(|s| !s.is_empty())
         } else {
             true
         }
+    }
+
+    /// The recipient's devices we can encrypt to, except their main one.
+    async fn usable_sub_devices(
+        &self,
+        recipient: &ServiceId,
+    ) -> Result<Vec<DeviceId>, SignalProtocolError> {
+        let mut usable = vec![];
+        for device_id in self
+            .protocol_store
+            .get_sub_device_sessions(recipient)
+            .await?
+        {
+            let address = recipient.to_protocol_address(device_id);
+            if self.protocol_store.has_usable_session(&address).await? {
+                usable.push(device_id);
+            }
+        }
+        Ok(usable)
     }
 
     /// Send a message `content` to a single `recipient`.
@@ -618,8 +635,6 @@ where
 
         let content_bytes = content.encode_to_vec();
 
-        let mut rng = rng();
-
         for _ in 0..4u8 {
             let Some(EncryptedMessages {
                 messages,
@@ -683,11 +698,11 @@ where
                     tracing::debug!("{:?}", m);
                     for extra_device_id in &m.extra_devices {
                         tracing::debug!(
-                            "dropping session with device {}",
+                            "archiving session with device {}",
                             extra_device_id
                         );
                         self.protocol_store
-                            .delete_service_addr_device_session(
+                            .archive_session(
                                 &recipient
                                     .to_protocol_address(*extra_device_id)?,
                             )
@@ -699,45 +714,33 @@ where
                             "creating session with missing device {}",
                             missing_device_id
                         );
-                        let remote_address = recipient
-                            .to_protocol_address(*missing_device_id)?;
                         let pre_key = self
                             .identified_ws
                             .get_pre_key(&recipient, *missing_device_id)
                             .await?;
 
-                        process_prekey_bundle(
-                            &remote_address,
-                            &self
-                                .local_aci
-                                .to_protocol_address(self.device_id)
-                                .expect("valid device id"),
-                            &mut self.protocol_store.clone(),
-                            &mut self.protocol_store,
-                            &pre_key,
-                            SystemTime::now(),
-                            &mut rng,
-                        )
-                        .await
-                        .map_err(|e| {
-                            error!("failed to create session: {}", e);
-                            MessageSenderError::UntrustedIdentity {
-                                address: recipient,
-                            }
-                        })?;
+                        self.cipher
+                            .start_sessions(&recipient, &[pre_key])
+                            .await
+                            .map_err(|e| {
+                                error!("failed to create session: {}", e);
+                                MessageSenderError::UntrustedIdentity {
+                                    address: recipient,
+                                }
+                            })?;
                     }
                 },
                 Err(ServiceError::StaleDevices(ref m)) => {
                     tracing::debug!("{:?}", m);
-                    for extra_device_id in &m.stale_devices {
+                    for stale_device_id in &m.stale_devices {
                         tracing::debug!(
-                            "dropping session with device {}",
-                            extra_device_id
+                            "archiving session with device {}",
+                            stale_device_id
                         );
                         self.protocol_store
-                            .delete_service_addr_device_session(
+                            .archive_session(
                                 &recipient
-                                    .to_protocol_address(*extra_device_id)?,
+                                    .to_protocol_address(*stale_device_id)?,
                             )
                             .await?;
                     }
@@ -935,82 +938,57 @@ where
         unidentified_access: Option<&SenderCertificate>,
         content: &[u8],
     ) -> Result<Option<EncryptedMessages>, MessageSenderError> {
-        let mut messages = vec![];
+        let main_address = recipient.to_protocol_address(*DEFAULT_DEVICE_ID);
+        let to_ourselves =
+            recipient == &self.local_aci || recipient == &self.local_pni;
+        let main_is_us = to_ourselves && self.device_id == *DEFAULT_DEVICE_ID;
 
-        let mut devices: HashSet<DeviceId> = self
-            .protocol_store
-            .get_sub_device_sessions(recipient)
-            .await?
-            .into_iter()
-            .collect();
+        if !main_is_us
+            && !self
+                .protocol_store
+                .has_usable_session(&main_address)
+                .await?
+        {
+            info!("establishing new sessions with {}", main_address.name());
+            // The answer has the keys of all their devices.
+            let pre_keys = match self
+                .identified_ws
+                .get_pre_keys(recipient, *DEFAULT_DEVICE_ID)
+                .await
+            {
+                Ok(pre_keys) => pre_keys,
+                Err(ServiceError::NotFoundError) => {
+                    return Err(MessageSenderError::NotFound {
+                        service_id: *recipient,
+                    });
+                },
+                Err(e) => return Err(e.into()),
+            };
+            self.cipher.start_sessions(recipient, &pre_keys).await?;
+        }
 
+        let mut devices = self.usable_sub_devices(recipient).await?;
         // always send to the primary device no matter what
-        devices.insert(*DEFAULT_DEVICE_ID);
-
+        devices.push(*DEFAULT_DEVICE_ID);
         // never try to send messages to the sender device
-        match recipient {
-            ServiceId::Aci(aci) => {
-                if *aci == self.local_aci {
-                    devices.remove(&self.device_id);
-                }
-            },
-            ServiceId::Pni(pni) => {
-                if *pni == self.local_pni {
-                    devices.remove(&self.device_id);
-                }
-            },
-        };
+        if to_ourselves {
+            devices.retain(|device_id| *device_id != self.device_id);
+        }
 
+        let mut messages = Vec::with_capacity(devices.len());
         for device_id in devices {
             trace!("sending message to device {}", device_id);
-            // `create_encrypted_message` may fail with `SessionNotFound` if the session is corrupted;
-            // see https://github.com/whisperfish/libsignal-client/commit/601454d20.
-            // If this happens, delete the session and retry.
-            for _attempt in 0..2 {
-                match self
-                    .create_encrypted_message(
-                        recipient,
-                        unidentified_access,
-                        device_id,
-                        content,
-                    )
-                    .await
-                {
-                    Ok(message) => {
-                        messages.push(message);
-                        break;
-                    },
-                    Err(MessageSenderError::ServiceError(
-                        ServiceError::SignalProtocolError(
-                            SignalProtocolError::SessionNotFound(
-                                SessionNotFound {
-                                    address: Some(addr),
-                                    op,
-                                },
-                            ),
-                        ),
-                    )) => {
-                        // SessionNotFound is returned on certain session corruption.
-                        // Since delete_session *creates* a session if it doesn't exist,
-                        // the NotFound error is an indicator of session corruption.
-                        // Try to delete this session, if it gets succesfully deleted, retry.  Otherwise, fail.
-                        tracing::warn!("Potential session corruption for {}, deleting session", addr);
-                        match self.protocol_store.delete_session(&addr).await {
-                            Ok(()) => continue,
-                            Err(error) => {
-                                tracing::warn!(%error, %addr, "failed to delete session");
-                                return Err(
-                                    SignalProtocolError::SessionNotFound(
-                                        SessionNotFound::new(addr, op),
-                                    )
-                                    .into(),
-                                );
-                            },
-                        }
-                    },
-                    Err(e) => return Err(e),
-                }
-            }
+            let message = self
+                .cipher
+                .encrypt(
+                    &recipient.to_protocol_address(device_id),
+                    unidentified_access,
+                    content,
+                    &mut rng(),
+                )
+                .instrument(tracing::trace_span!("encrypting message"))
+                .await?;
+            messages.push(message);
         }
 
         if messages.is_empty() {
@@ -1029,105 +1007,6 @@ where
                     })?,
             }))
         }
-    }
-
-    /// Equivalent to `getEncryptedMessage`
-    ///
-    /// When no session with the recipient exists, we need to create one.
-    #[tracing::instrument(
-        level = "trace",
-        skip(self, unidentified_access, content),
-        fields(unidentified_access = unidentified_access.is_some(), recipient = recipient.service_id_string()),
-    )]
-    pub(crate) async fn create_encrypted_message(
-        &mut self,
-        recipient: &ServiceId,
-        unidentified_access: Option<&SenderCertificate>,
-        device_id: DeviceId,
-        content: &[u8],
-    ) -> Result<OutgoingPushMessage, MessageSenderError> {
-        let recipient_protocol_address =
-            recipient.to_protocol_address(device_id);
-
-        tracing::trace!(
-            "encrypting message for {}",
-            recipient_protocol_address
-        );
-
-        // establish a session with the recipient/device if necessary
-        // no need to establish a session with ourselves (and our own current device)
-        if self
-            .protocol_store
-            .load_session(&recipient_protocol_address)
-            .await?
-            .is_none()
-        {
-            info!(
-                "establishing new session with {}",
-                recipient_protocol_address
-            );
-            let pre_keys = match self
-                .identified_ws
-                .get_pre_keys(recipient, device_id)
-                .await
-            {
-                Ok(ok) => {
-                    tracing::trace!("Get prekeys OK");
-                    ok
-                },
-                Err(ServiceError::NotFoundError) => {
-                    return Err(MessageSenderError::NotFound {
-                        service_id: *recipient,
-                    });
-                },
-                Err(e) => Err(e)?,
-            };
-
-            let mut rng = rng();
-
-            for pre_key_bundle in pre_keys {
-                if recipient == &self.local_aci
-                    && self.device_id == pre_key_bundle.device_id()?
-                {
-                    trace!("not establishing a session with myself!");
-                    continue;
-                }
-
-                let pre_key_address = get_preferred_protocol_address(
-                    &self.protocol_store,
-                    recipient,
-                    pre_key_bundle.device_id()?,
-                )
-                .await?;
-
-                process_prekey_bundle(
-                    &pre_key_address,
-                    &self
-                        .local_aci
-                        .to_protocol_address(self.device_id)
-                        .expect("valid device id"),
-                    &mut self.protocol_store.clone(),
-                    &mut self.protocol_store,
-                    &pre_key_bundle,
-                    SystemTime::now(),
-                    &mut rng,
-                )
-                .await?;
-            }
-        }
-
-        let message = self
-            .cipher
-            .encrypt(
-                &recipient_protocol_address,
-                unidentified_access,
-                content,
-                &mut rng(),
-            )
-            .instrument(tracing::trace_span!("encrypting message"))
-            .await?;
-
-        Ok(message)
     }
 
     fn create_multi_device_sent_transcript_content<'a>(
