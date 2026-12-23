@@ -213,7 +213,7 @@ pub struct EncryptedMessages {
 
 impl<S> MessageSender<S>
 where
-    S: ProtocolStore + SenderKeyStore + SessionStoreExt + Sync + Clone,
+    S: ProtocolStore + SenderKeyStore + SessionStoreExt + Clone,
 {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
