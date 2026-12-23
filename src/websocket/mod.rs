@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
 
 use std::future::Future;
 
@@ -40,6 +41,9 @@ pub mod stickers;
 mod usernames;
 
 pub use request::WebSocketRequestMessageBuilder;
+
+/// Signal's server closes a websocket after 90 s without a word from us, who send one every 30 s.
+const CLOSED_BY_SERVER_AFTER: Duration = Duration::from_secs(120);
 
 type RequestStreamItem = (
     WebSocketRequestMessage,
@@ -242,6 +246,8 @@ impl SignalWebSocketProcess {
         );
         // By default, ticks missed in a stall come all at once, with no time for an answer in between.
         ka_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // Not an `Instant`, which stands still during sleep on Linux and macOS.
+        let mut last_tick = SystemTime::now();
         // The answer to a keepalive can wait behind a lot of messages.
         let mut heard_since_tick = false;
 
@@ -339,9 +345,12 @@ impl SignalWebSocketProcess {
                 }
                 _ = ka_interval.tick().fuse() => {
                     use prost::Message;
+                    let since_last_tick = last_tick.elapsed().unwrap_or_default();
+                    last_tick = SystemTime::now();
                     let heard = mem::take(&mut heard_since_tick);
-                    if !heard && !self.outgoing_keep_alive_set.is_empty() {
-                        tracing::warn!("Websocket will be closed due to failed keepalives.");
+                    let unanswered = !heard && !self.outgoing_keep_alive_set.is_empty();
+                    if since_last_tick > CLOSED_BY_SERVER_AFTER || unanswered {
+                        tracing::warn!(?since_last_tick, "Websocket will be closed due to failed keepalives.");
                         if let Err(e) = self.ws.close(reqwest_websocket::CloseCode::Away, None).await {
                             tracing::debug!("Could not close WebSocket: {:?}", e);
                         }
@@ -507,8 +516,6 @@ impl WebSocketResponseMessage {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use async_tungstenite::{
         tokio::{accept_async, TokioAdapter},
         tungstenite, WebSocketStream,
