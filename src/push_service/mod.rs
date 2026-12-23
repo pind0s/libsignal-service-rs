@@ -101,6 +101,8 @@ impl PushService {
             .read_timeout(Duration::from_secs(65))
             .user_agent(user_agent.as_ref())
             .http1_only()
+            // Less than the 30 s after which Signal's storage service closes an idle connection.
+            .pool_idle_timeout(Duration::from_secs(20))
             .build()
             .unwrap();
 
