@@ -1,9 +1,10 @@
 use chrono::Utc;
 use libsignal_core::DeviceId;
-use libsignal_protocol::{Pni, ProtocolAddress, ServiceId};
+use libsignal_protocol::{ContentHint, Pni, ProtocolAddress, ServiceId};
 use prost::Message;
 use std::fmt;
 use uuid::Uuid;
+use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 
 pub use crate::{
     proto::{
@@ -200,6 +201,52 @@ impl ContentBody {
             // PNI signature gets added down the message sender stream
             pni_signature_message: None,
         }
+    }
+}
+
+impl crate::proto::Content {
+    /// Whether we can send it again, as Signal Desktop says it for each kind.
+    pub(crate) fn content_hint(&self) -> ContentHint {
+        use crate::proto::content::Content;
+
+        match &self.content {
+            Some(Content::DataMessage(message))
+                if message.group_call_update.is_some() =>
+            {
+                ContentHint::Default
+            },
+            Some(
+                Content::DataMessage(_)
+                | Content::EditMessage(_)
+                | Content::SyncMessage(_)
+                | Content::ReceiptMessage(_)
+                | Content::NullMessage(_),
+            ) => ContentHint::Resendable,
+            Some(Content::TypingMessage(_) | Content::StoryMessage(_))
+            | None => ContentHint::Implicit,
+            Some(
+                Content::CallMessage(_) | Content::DecryptionErrorMessage(_),
+            ) => ContentHint::Default,
+        }
+    }
+
+    /// The ID of the group it is for, if any.
+    pub(crate) fn group_id(&self) -> Option<Vec<u8>> {
+        use crate::proto::content::Content;
+
+        let group = match self.content.as_ref()? {
+            Content::DataMessage(message) => message.group_v2.as_ref()?,
+            Content::EditMessage(message) => {
+                message.data_message.as_ref()?.group_v2.as_ref()?
+            },
+            Content::StoryMessage(message) => message.group.as_ref()?,
+            Content::TypingMessage(message) => return message.group_id.clone(),
+            _ => return None,
+        };
+        let master_key =
+            GroupMasterKey::new(group.master_key().try_into().ok()?);
+        let params = GroupSecretParams::derive_from_master_key(master_key);
+        Some(params.get_group_identifier().to_vec())
     }
 }
 

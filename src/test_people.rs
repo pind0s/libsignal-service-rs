@@ -104,6 +104,23 @@ impl Person {
         }
     }
 
+    pub(crate) async fn two_with_a_session() -> (Self, Self) {
+        let (mut alice, mut bob) = (Self::new().await, Self::new().await);
+        alice.start_session(&bob).await;
+        let hello = alice.write(&bob, "hello").await;
+        bob.read(hello).await.unwrap();
+        let reply = bob.write(&alice, "hello").await;
+        alice.read(reply).await.unwrap();
+        (alice, bob)
+    }
+
+    pub(crate) async fn lose_session(&mut self, with: &Person) {
+        self.store
+            .store_session(&with.address, &SessionRecord::new_fresh())
+            .await
+            .unwrap();
+    }
+
     pub(crate) fn service_id(&self) -> ServiceId {
         ServiceId::parse_from_service_id_string(self.address.name()).unwrap()
     }

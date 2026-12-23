@@ -3,9 +3,9 @@ use std::time::SystemTime;
 use chrono::prelude::*;
 use libsignal_core::{curve::CurveError, InvalidDeviceId};
 use libsignal_protocol::{
-    Aci, DecryptionErrorMessage, DeviceId, IdentityKey, IdentityKeyPair,
-    PlaintextContent, Pni, ProtocolStore, SenderCertificate, SenderKeyStore,
-    ServiceId, SignalProtocolError,
+    Aci, ContentHint, DecryptionErrorMessage, DeviceId, IdentityKey,
+    IdentityKeyPair, PlaintextContent, Pni, ProtocolStore, SenderCertificate,
+    SenderKeyStore, ServiceId, SignalProtocolError,
 };
 use prost::Message;
 use rand::{rng, CryptoRng, Rng};
@@ -58,6 +58,9 @@ pub struct OutgoingPushMessages {
 /// A message before it is encrypted for each of the recipient's devices.
 pub(crate) struct OutgoingMessage {
     pub(crate) body: OutgoingBody,
+    /// This and `group_id` are only for sealed envelopes.
+    pub(crate) content_hint: ContentHint,
+    pub(crate) group_id: Option<Vec<u8>>,
     pub(crate) timestamp: u64,
     pub(crate) online: bool,
 }
@@ -87,6 +90,8 @@ impl OutgoingMessage {
         };
         Ok(Self {
             body,
+            content_hint: content.content_hint(),
+            group_id: content.group_id(),
             timestamp,
             online,
         })

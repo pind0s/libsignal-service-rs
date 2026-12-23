@@ -605,8 +605,8 @@ where
                 ciphertext.message_type(),
                 certificate.clone(),
                 ciphertext.serialize().to_vec(),
-                ContentHint::Default,
-                None,
+                message.content_hint,
+                message.group_id.clone(),
             )?;
             let sealed = sealed_sender_encrypt_from_usmc(
                 address,
@@ -782,11 +782,12 @@ pub async fn get_preferred_protocol_address<S: SessionStore>(
 
 #[cfg(test)]
 mod tests {
-    use libsignal_protocol::SessionRecord;
+    use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 
     use super::*;
     use crate::{
         content::ContentBody,
+        proto::{DataMessage, GroupContextV2},
         test_people::{text_message, Person},
     };
 
@@ -880,19 +881,8 @@ mod tests {
     #[tokio::test]
     async fn a_message_that_cannot_be_opened_can_be_asked_for_again() {
         for sealed in [false, true] {
-            let (mut alice, mut bob) =
-                (Person::new().await, Person::new().await);
-            alice.start_session(&bob).await;
-            let hello = alice.write(&bob, "hello").await;
-            bob.read(hello).await.unwrap();
-            let reply = bob.write(&alice, "hello").await;
-            alice.read(reply).await.unwrap();
-
-            // Bob loses his session.
-            bob.store
-                .store_session(&alice.address, &SessionRecord::new_fresh())
-                .await
-                .unwrap();
+            let (mut alice, mut bob) = Person::two_with_a_session().await;
+            bob.lose_session(&alice).await;
             let message = text_message("lost", 1234);
             let lost = alice.send(&bob, &message, sealed).await;
             let Err(ServiceError::DecryptionFailed(failure)) =
@@ -933,6 +923,32 @@ mod tests {
             let again = alice.send(&bob, &message, sealed).await;
             assert_eq!(bob.read(again).await.unwrap(), "lost");
         }
+    }
+
+    #[tokio::test]
+    async fn a_lost_group_message_names_its_group() {
+        let (mut alice, mut bob) = Person::two_with_a_session().await;
+        bob.lose_session(&alice).await;
+        let message = DataMessage {
+            group_v2: Some(GroupContextV2 {
+                master_key: Some(vec![1; 32]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let content = ContentBody::from(message).into_proto();
+        let message = OutgoingMessage::new(&content, 1234, false).unwrap();
+        let lost = alice.send(&bob, &message, true).await;
+
+        let Err(ServiceError::DecryptionFailed(failure)) = bob.read(lost).await
+        else {
+            panic!("opened without a session");
+        };
+
+        let master_key = GroupMasterKey::new([1; 32]);
+        let group = GroupSecretParams::derive_from_master_key(master_key);
+        assert_eq!(failure.group_id, Some(group.get_group_identifier().into()));
+        assert_eq!(failure.content_hint, ContentHint::Resendable);
     }
 
     #[tokio::test]
