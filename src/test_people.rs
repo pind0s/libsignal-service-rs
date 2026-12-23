@@ -1,6 +1,6 @@
 //! People with real keys in memory, who write to each other.
 
-use std::{cell::RefCell, rc::Rc, time::SystemTime};
+use std::{cell::RefCell, rc::Rc};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -10,12 +10,12 @@ use libsignal_protocol::{
     kem, Aci, Direction, GenericSignedPreKey, IdentityChange, IdentityKey,
     IdentityKeyPair, IdentityKeyStore, InMemSignalProtocolStore, KeyPair,
     KyberPreKeyId, KyberPreKeyRecord, KyberPreKeyStore, PreKeyBundle, PreKeyId,
-    PreKeyRecord, PreKeyStore, ProtocolAddress, ProtocolStore, PublicKey,
-    SenderKeyRecord, SenderKeyStore, ServiceId, SessionRecord, SessionStore,
+    PreKeyRecord, PreKeyStore, PrivateKey, ProtocolAddress, ProtocolStore,
+    PublicKey, SenderCertificate, SenderKeyRecord, SenderKeyStore,
+    ServerCertificate, ServiceId, SessionRecord, SessionStore,
     SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
     Timestamp,
 };
-use prost::Message;
 use rand::{rng, Rng};
 use uuid::Uuid;
 
@@ -25,6 +25,7 @@ use crate::{
     envelope::Envelope,
     proto::DataMessage,
     push_service::{ServiceError, DEFAULT_DEVICE_ID},
+    sender::OutgoingMessage,
     session_store::SessionStoreExt,
     utils::BASE64_RELAXED,
 };
@@ -89,7 +90,12 @@ impl Person {
         let aci = Aci::from(Uuid::from_u128(rng.random()));
         let address =
             ServiceId::from(aci).to_protocol_address(*DEFAULT_DEVICE_ID);
-        let cipher = ServiceCipher::new(store.clone(), vec![], address.clone());
+        let trust_root = trust_root().public_key().unwrap();
+        let cipher = ServiceCipher::new(
+            store.clone(),
+            vec![trust_root],
+            address.clone(),
+        );
         Self {
             address,
             store,
@@ -121,29 +127,61 @@ impl Person {
         self.store.has_usable_session(&with.address).await.unwrap()
     }
 
-    /// An unsealed envelope with a text for `to`.
-    pub(crate) async fn write(&mut self, to: &Person, text: &str) -> Envelope {
-        let message = DataMessage {
-            body: Some(text.to_owned()),
-            ..Default::default()
-        };
-        let content = ContentBody::from(message).into_proto().encode_to_vec();
-        let message = self
+    /// What proves to others who sent a sealed envelope.
+    fn certificate(&self) -> SenderCertificate {
+        let mut rng = rng();
+        let server = KeyPair::generate(&mut rng);
+        let server_certificate = ServerCertificate::new(
+            1,
+            server.public_key,
+            &trust_root(),
+            &mut rng,
+        )
+        .unwrap();
+        SenderCertificate::new(
+            self.address.name().to_owned(),
+            None,
+            *self.bundle.identity_key().unwrap().public_key(),
+            self.address.device_id(),
+            Timestamp::from_epoch_millis(u64::MAX),
+            server_certificate,
+            &server.private_key,
+            &mut rng,
+        )
+        .unwrap()
+    }
+
+    /// The envelope that `to` gets.
+    pub(crate) async fn send(
+        &mut self,
+        to: &Person,
+        message: &OutgoingMessage,
+        sealed: bool,
+    ) -> Envelope {
+        let certificate = sealed.then(|| self.certificate());
+        let encrypted = self
             .cipher
-            .encrypt(&to.address, None, &content, &mut rng())
+            .encrypt(&to.address, certificate.as_ref(), message, &mut rng())
             .await
             .unwrap();
-        let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
-        Envelope {
-            r#type: Some(message.r#type as i32),
-            source_service_id: Some(self.address.name().to_owned()),
-            source_device_id: Some(self.address.device_id().into()),
+        let mut envelope = Envelope {
+            r#type: Some(encrypted.r#type as i32),
             destination_service_id: Some(to.address.name().to_owned()),
-            client_timestamp: Some(now),
-            server_timestamp: Some(now),
-            content: Some(BASE64_RELAXED.decode(message.content).unwrap()),
+            client_timestamp: Some(message.timestamp),
+            server_timestamp: Some(message.timestamp),
+            content: Some(BASE64_RELAXED.decode(encrypted.content).unwrap()),
             ..Default::default()
+        };
+        if !sealed {
+            envelope.source_service_id = Some(self.address.name().to_owned());
+            envelope.source_device_id = Some(self.address.device_id().into());
         }
+        envelope
+    }
+
+    /// An unsealed envelope with a text for `to`.
+    pub(crate) async fn write(&mut self, to: &Person, text: &str) -> Envelope {
+        self.send(to, &text_message(text, 1), false).await
     }
 
     /// The text in an envelope.
@@ -159,6 +197,20 @@ impl Person {
         };
         Ok(message.body.unwrap())
     }
+}
+
+pub(crate) fn text_message(text: &str, timestamp: u64) -> OutgoingMessage {
+    let message = DataMessage {
+        body: Some(text.to_owned()),
+        ..Default::default()
+    };
+    let content = ContentBody::from(message).into_proto();
+    OutgoingMessage::new(&content, timestamp, false).unwrap()
+}
+
+/// The key that everyone trusts for sender certificates.
+fn trust_root() -> PrivateKey {
+    PrivateKey::deserialize(&[1; 32]).unwrap()
 }
 
 /// libsignal's store in memory, but its clones share what's in it, as a

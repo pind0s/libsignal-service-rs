@@ -3,9 +3,11 @@ use std::time::SystemTime;
 use chrono::prelude::*;
 use libsignal_core::{curve::CurveError, InvalidDeviceId};
 use libsignal_protocol::{
-    Aci, DeviceId, IdentityKey, IdentityKeyPair, Pni, ProtocolStore,
-    SenderCertificate, SenderKeyStore, ServiceId, SignalProtocolError,
+    Aci, DecryptionErrorMessage, DeviceId, IdentityKey, IdentityKeyPair,
+    PlaintextContent, Pni, ProtocolStore, SenderCertificate, SenderKeyStore,
+    ServiceId, SignalProtocolError,
 };
+use prost::Message;
 use rand::{rng, CryptoRng, Rng};
 use tracing::{debug, error, info, trace, warn};
 use tracing_futures::Instrument;
@@ -51,6 +53,44 @@ pub struct OutgoingPushMessages {
     pub timestamp: u64,
     pub messages: Vec<OutgoingPushMessage>,
     pub online: bool,
+}
+
+/// A message before it is encrypted for each of the recipient's devices.
+pub(crate) struct OutgoingMessage {
+    pub(crate) body: OutgoingBody,
+    pub(crate) timestamp: u64,
+    pub(crate) online: bool,
+}
+
+pub(crate) enum OutgoingBody {
+    /// An encoded [`Content`](crate::proto::Content).
+    Content(Vec<u8>),
+    /// Not encrypted, as the session may be what's broken.
+    RetryRequest(PlaintextContent),
+}
+
+impl OutgoingMessage {
+    pub(crate) fn new(
+        content: &crate::proto::Content,
+        timestamp: u64,
+        online: bool,
+    ) -> Result<Self, SignalProtocolError> {
+        use crate::proto::content::Content;
+
+        let body = match &content.content {
+            Some(Content::DecryptionErrorMessage(request)) => {
+                let request =
+                    DecryptionErrorMessage::try_from(request.as_slice())?;
+                OutgoingBody::RetryRequest(request.into())
+            },
+            _ => OutgoingBody::Content(content.encode_to_vec()),
+        };
+        Ok(Self {
+            body,
+            timestamp,
+            online,
+        })
+    }
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -309,7 +349,6 @@ where
     where
         Contacts: IntoIterator<Item = ContactDetails>,
     {
-        use prost::Message;
         let mut out = Vec::new();
         for contact in contacts {
             contact
@@ -544,60 +583,31 @@ where
         results
     }
 
-    /// Send a sender-key retry receipt
+    /// Send `content` to a recipient and nobody else: our own devices get no
+    /// copy.
     ///
-    /// The receipt goes out as a regular encrypted (or sealed-sender encrypted,
-    /// when `unidentified_access` is supplied) `Content`, so it rides the same
-    /// fan-out, session repair, and retry machinery as any other message.
-    ///
-    /// Divergences from the official clients:
-    /// - Official clients deliver retry receipts as unencrypted `PlaintextContent`;
-    ///   receiving clients accept the DEM inside an encrypted `Content` too.
-    /// - Under sealed sender they use `ContentHint::Implicit` and attach the
-    ///   group id; our sealed path hardcodes `ContentHint::Default` without a
-    ///   group id (see `sealed_sender_encrypt`).  Harmless in practice: the
-    ///   receipt's original sender finds its send-log entry by timestamp.
+    /// The retry request of a
+    /// [`DecryptionFailure`](crate::cipher::DecryptionFailure) goes to its
+    /// sender, who answers with what they sent then, and with the `timestamp`
+    /// it had.
     #[tracing::instrument(
-        skip(self, unidentified_access),
-        fields(recipient = recipient.service_id_string(), unidentified_send = unidentified_access.is_some(), failed_timestamp),
+        skip(self, unidentified_access, content),
+        fields(recipient = recipient.service_id_string(), unidentified_access = unidentified_access.is_some()),
     )]
-    pub async fn send_sender_key_decryption_error_message(
+    pub async fn send_content(
         &mut self,
         recipient: &ServiceId,
         unidentified_access: Option<&UnidentifiedAccess>,
-        failed_timestamp: u64,
-        failed_device: DeviceId,
-    ) -> Result<(), MessageSenderError> {
-        info!("sending retry receipt/decryption error");
-
-        // The absent `ratchet_key` marks this as a sender-key failure.
-        // This function assumes the 1:1 session is intact, and hence tries to
-        // transmit the DME through the 1:1 encrypted (sealed, if available) channel.
-        //
-        // A DME for a 1:1 decrypt failure carries `ratchet_key`
-        // and must be deliverable *without* depending on the session under
-        // repair; upstream sends those as unencrypted `PlaintextContent`
-        // (or sealed USMC) envelopes.  Implement that case as a sibling
-        // function producing plaintext envelopes over this same fan-out.
-        let content_body = ContentBody::DecryptionErrorMessage(
-            crate::proto::DecryptionErrorMessage {
-                ratchet_key: None,
-                timestamp: Some(failed_timestamp),
-                device_id: Some(failed_device.into()),
-            },
-        );
-
-        self.try_send_message(
+        content: &crate::proto::Content,
+        timestamp: u64,
+        online: bool,
+    ) -> SendMessageResult {
+        self.try_send(
             *recipient,
             unidentified_access,
-            &content_body,
-            Utc::now().timestamp_millis() as u64,
-            false,
-            false,
+            &OutgoingMessage::new(content, timestamp, online)?,
         )
-        .await?;
-
-        Ok(())
+        .await
     }
 
     /// Send a message (`content`) to an address (`recipient`).
@@ -609,11 +619,29 @@ where
     async fn try_send_message(
         &mut self,
         recipient: ServiceId,
-        mut unidentified_access: Option<&UnidentifiedAccess>,
+        unidentified_access: Option<&UnidentifiedAccess>,
         content_body: &ContentBody,
         timestamp: u64,
         include_pni_signature: bool,
         online: bool,
+    ) -> SendMessageResult {
+        let mut content = content_body.clone().into_proto();
+        if include_pni_signature {
+            content.pni_signature_message = Some(self.create_pni_signature()?);
+        }
+        self.try_send(
+            recipient,
+            unidentified_access,
+            &OutgoingMessage::new(&content, timestamp, online)?,
+        )
+        .await
+    }
+
+    async fn try_send(
+        &mut self,
+        recipient: ServiceId,
+        mut unidentified_access: Option<&UnidentifiedAccess>,
+        message: &OutgoingMessage,
     ) -> SendMessageResult {
         trace!("trying to send a message");
 
@@ -626,15 +654,6 @@ where
             );
         }
 
-        use prost::Message;
-
-        let mut content = content_body.clone().into_proto();
-        if include_pni_signature {
-            content.pni_signature_message = Some(self.create_pni_signature()?);
-        }
-
-        let content_bytes = content.encode_to_vec();
-
         for _ in 0..4u8 {
             let Some(EncryptedMessages {
                 messages,
@@ -643,7 +662,7 @@ where
                 .create_encrypted_messages(
                     &recipient,
                     unidentified_access.map(|x| &x.certificate),
-                    &content_bytes,
+                    message,
                 )
                 .await?
             else {
@@ -659,9 +678,9 @@ where
                 .collect();
             let messages = OutgoingPushMessages {
                 destination: recipient,
-                timestamp,
+                timestamp: message.timestamp,
                 messages,
-                online,
+                online: message.online,
             };
 
             let send = if recipient == self.local_aci {
@@ -929,14 +948,14 @@ where
     // Equivalent with `getEncryptedMessages`
     #[tracing::instrument(
         level = "trace",
-        skip(self, unidentified_access, content),
+        skip(self, unidentified_access, message),
         fields(unidentified_access = unidentified_access.is_some(), recipient = recipient.service_id_string()),
     )]
     async fn create_encrypted_messages(
         &mut self,
         recipient: &ServiceId,
         unidentified_access: Option<&SenderCertificate>,
-        content: &[u8],
+        message: &OutgoingMessage,
     ) -> Result<Option<EncryptedMessages>, MessageSenderError> {
         let main_address = recipient.to_protocol_address(*DEFAULT_DEVICE_ID);
         let to_ourselves =
@@ -978,17 +997,17 @@ where
         let mut messages = Vec::with_capacity(devices.len());
         for device_id in devices {
             trace!("sending message to device {}", device_id);
-            let message = self
+            let encrypted = self
                 .cipher
                 .encrypt(
                     &recipient.to_protocol_address(device_id),
                     unidentified_access,
-                    content,
+                    message,
                     &mut rng(),
                 )
                 .instrument(tracing::trace_span!("encrypting message"))
                 .await?;
-            messages.push(message);
+            messages.push(encrypted);
         }
 
         if messages.is_empty() {

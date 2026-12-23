@@ -8,7 +8,7 @@ use serde::Deserialize;
 use zkgroup::{ZkGroupDeserializationFailure, ZkGroupVerificationFailure};
 
 use crate::{
-    cipher::SealedSenderDecryptionError,
+    cipher::DecryptionFailure,
     groups_v2::GroupDecodingError,
     websocket::registration::{
         RegistrationLockFailure, RegistrationSessionMetadataResponse,
@@ -86,8 +86,8 @@ pub enum ServiceError {
     #[error("Protocol error: {0}")]
     SignalProtocolError(#[from] SignalProtocolError),
 
-    #[error("Sealed sender decryption error: {0}")]
-    SealedSenderDecryptionError(#[from] SealedSenderDecryptionError),
+    #[error(transparent)]
+    DecryptionFailed(Box<DecryptionFailure>),
 
     #[error("invalid device id: {0}")]
     InvalidDeviceId(#[from] libsignal_core::InvalidDeviceId),

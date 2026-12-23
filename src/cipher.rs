@@ -7,25 +7,23 @@ use libsignal_protocol::{
     group_decrypt, message_decrypt_prekey, message_decrypt_signal,
     message_encrypt, process_prekey_bundle,
     process_sender_key_distribution_message, sealed_sender_decrypt_to_usmc,
-    sealed_sender_encrypt, CiphertextMessageType, DeviceId, IdentityKeyStore,
-    KyberPreKeyStore, PlaintextContent, Pni, PreKeyBundle, PreKeySignalMessage,
-    PreKeyStore, ProtocolAddress, ProtocolStore, PublicKey,
-    SealedSenderDecryptionResult, SenderCertificate,
-    SenderKeyDistributionMessage, SenderKeyStore, ServiceId, SessionNotFound,
-    SessionStore, SessionUsabilityRequirements, SignalMessage,
-    SignalProtocolError, SignedPreKeyStore, Timestamp,
+    sealed_sender_encrypt_from_usmc, CiphertextMessage, CiphertextMessageType,
+    ContentHint, DecryptionErrorMessage, DeviceId, PlaintextContent, Pni,
+    PreKeyBundle, PreKeySignalMessage, ProtocolAddress, ProtocolStore,
+    PublicKey, SenderCertificate, SenderKeyDistributionMessage, SenderKeyStore,
+    ServiceId, SessionNotFound, SessionStore, SessionUsabilityRequirements,
+    SignalMessage, SignalProtocolError, Timestamp,
     UnidentifiedSenderMessageContent,
 };
 use prost::Message;
 use rand::{rng, CryptoRng, Rng};
-use uuid::Uuid;
 
 use crate::{
     content::{Content, Metadata},
     envelope::Envelope,
     proto::PniSignatureMessage,
     push_service::{ServiceError, DEFAULT_DEVICE_ID},
-    sender::OutgoingPushMessage,
+    sender::{OutgoingBody, OutgoingMessage, OutgoingPushMessage},
     session_store::SessionStoreExt,
     utils::BASE64_RELAXED,
     ServiceIdExt,
@@ -356,190 +354,163 @@ where
             reason: "unparseable server timestamp",
         });
 
-        /// Decrypted bytes plus the [`Metadata`] fields that vary by envelope type.
-        struct DecryptedPayload {
-            data: Vec<u8>,
-            sender: ServiceId,
-            sender_device: DeviceId,
-            was_plaintext: bool,
-            unidentified_sender: bool,
-            needs_receipt: bool,
+        use crate::proto::envelope::Type;
+        let unidentified_sender = envelope.r#type() == Type::UnidentifiedSender;
+        let usmc;
+        let received = if unidentified_sender {
+            if source_service_id.is_some() {
+                tracing::warn!(?envelope, "Received an unidentified delivery over an identified channel.  Marking needs_receipt=false");
+            }
+            usmc = self.unseal(ciphertext, envelope.client_timestamp()).await?;
+            ReceivedMessage::sealed(&usmc)?
+        } else {
+            let Some(sender) = source_service_id else {
+                return Err(ServiceError::InvalidFrame {
+                    reason: "unsealed envelope without a sender",
+                });
+            };
+            ReceivedMessage {
+                sender,
+                sender_device: envelope.source_device_id().try_into()?,
+                message_type: match envelope.r#type() {
+                    Type::DoubleRatchet => CiphertextMessageType::Whisper,
+                    Type::PrekeyMessage => CiphertextMessageType::PreKey,
+                    Type::PlaintextContent => CiphertextMessageType::Plaintext,
+                    _ => {
+                        return Err(ServiceError::InvalidFrame {
+                            reason: "envelope has unknown type",
+                        });
+                    },
+                },
+                ciphertext,
+                // Unsealed envelopes have no hint, but what our own devices
+                // send can always be sent again.
+                content_hint: if sender == local_service {
+                    ContentHint::Resendable
+                } else {
+                    ContentHint::Default
+                },
+                group_id: None,
+            }
+        };
+        if received.sender == local_service
+            && received.sender_device == self.local_address.device_id()
+        {
+            return Err(SignalProtocolError::SealedSenderSelfSend.into());
         }
 
-        use crate::proto::envelope::Type;
-        let parts = match envelope.r#type() {
-            Type::PrekeyMessage => {
-                let source_service_id = source_service_id
-                    .expect("prekey bundle format contains source_service_id");
-                let sender_device = envelope.source_device_id().try_into()?;
-                let sender = get_preferred_protocol_address(
-                    &self.protocol_store,
-                    &source_service_id,
-                    sender_device,
-                )
-                .await?;
+        let mut data = match self.decrypt_message(&received, csprng).await {
+            Ok(data) => data,
+            // Signal's apps don't ask again for what was sent to a PNI.
+            Err(error)
+                if destination_service_id.kind() == ServiceIdKind::Pni =>
+            {
+                return Err(error.into());
+            },
+            Err(error) => {
+                return Err(received.failed(error, envelope.client_timestamp()));
+            },
+        };
+        strip_padding(&mut data)?;
 
-                let mut data = message_decrypt_prekey(
-                    &PreKeySignalMessage::try_from(&ciphertext[..])?,
+        let message = crate::proto::Content::decode(data.as_slice())?;
+        let pni_verified = if let Some(msg) = &message.pni_signature_message {
+            self.verify_pni_signature(
+                received.sender,
+                received.sender_device,
+                msg,
+            )
+            .await
+        } else {
+            None
+        };
+        let metadata = Metadata {
+            destination: destination_service_id,
+            sender: received.sender,
+            sender_device: received.sender_device,
+            client_timestamp: client_timestamp?,
+            server_timestamp: server_timestamp?,
+            needs_receipt: unidentified_sender && source_service_id.is_none(),
+            unidentified_sender,
+            was_plaintext: received.message_type
+                == CiphertextMessageType::Plaintext,
+            server_guid,
+            pni_verified,
+        };
+        Ok(Plaintext { metadata, message })
+    }
+
+    /// Opens a sealed envelope, but not yet the message in it, and checks the
+    /// certificate of its sender.
+    async fn unseal(
+        &self,
+        ciphertext: &[u8],
+        timestamp: u64,
+    ) -> Result<UnidentifiedSenderMessageContent, SignalProtocolError> {
+        let usmc =
+            sealed_sender_decrypt_to_usmc(ciphertext, &self.protocol_store)
+                .await?;
+        if !usmc.sender()?.validate_with_trust_roots(
+            &self.trust_roots,
+            Timestamp::from_epoch_millis(timestamp),
+        )? {
+            return Err(SignalProtocolError::InvalidSealedSenderMessage(
+                "trust root validation failed".to_string(),
+            ));
+        }
+        Ok(usmc)
+    }
+
+    async fn decrypt_message<R: Rng + CryptoRng>(
+        &mut self,
+        message: &ReceivedMessage<'_>,
+        csprng: &mut R,
+    ) -> Result<Vec<u8>, SignalProtocolError> {
+        let sender = ProtocolAddress::new(
+            message.sender.service_id_string(),
+            message.sender_device,
+        );
+        match message.message_type {
+            CiphertextMessageType::Whisper => {
+                message_decrypt_signal(
+                    &SignalMessage::try_from(message.ciphertext)?,
+                    &sender,
+                    &self.local_address,
+                    &mut self.protocol_store.clone(),
+                    &mut self.protocol_store,
+                    csprng,
+                )
+                .await
+            },
+            CiphertextMessageType::PreKey => {
+                let decrypted = message_decrypt_prekey(
+                    &PreKeySignalMessage::try_from(message.ciphertext)?,
                     &sender,
                     &self.local_address,
                     &mut self.protocol_store.clone(),
                     &mut self.protocol_store.clone(),
                     &mut self.protocol_store.clone(),
                     &self.protocol_store.clone(),
-                    &mut self.protocol_store.clone(),
-                    csprng,
-                )
-                .await?
-                .plaintext;
-
-                strip_padding(&mut data)?;
-                DecryptedPayload {
-                    data,
-                    sender: source_service_id,
-                    sender_device,
-                    was_plaintext: false,
-                    unidentified_sender: false,
-                    needs_receipt: false,
-                }
-            },
-            Type::PlaintextContent => {
-                tracing::warn!(?envelope, "Envelope with plaintext content.  This usually indicates a decryption retry.");
-                let source_service_id = source_service_id
-                    .expect("prekey bundle format contains source_service_id");
-                // Unsealed envelope wrapping a PlaintextContent.
-                // Should contain a DecryptionErrorMessage.
-                let plaintext_content =
-                    PlaintextContent::try_from(&ciphertext[..])?;
-                let mut data = plaintext_content.body().to_vec();
-                strip_padding(&mut data)?;
-                DecryptedPayload {
-                    data,
-                    sender: source_service_id,
-                    sender_device: envelope.source_device_id().try_into()?,
-                    was_plaintext: true,
-                    unidentified_sender: false,
-                    needs_receipt: false,
-                }
-            },
-            Type::DoubleRatchet => {
-                let source_service_id = source_service_id
-                    .expect("prekey bundle format contains source_service_id");
-                let sender_device = envelope.source_device_id().try_into()?;
-                let sender = get_preferred_protocol_address(
-                    &self.protocol_store,
-                    &source_service_id,
-                    sender_device,
-                )
-                .await?;
-
-                let mut data = message_decrypt_signal(
-                    &SignalMessage::try_from(&ciphertext[..])?,
-                    &sender,
-                    &self.local_address,
-                    &mut self.protocol_store.clone(),
-                    &mut self.protocol_store.clone(),
-                    csprng,
-                )
-                .await?;
-
-                strip_padding(&mut data)?;
-                DecryptedPayload {
-                    data,
-                    sender: source_service_id,
-                    sender_device,
-                    was_plaintext: false,
-                    unidentified_sender: false,
-                    needs_receipt: false,
-                }
-            },
-            Type::UnidentifiedSender => {
-                let SealedSenderDecryptionResult {
-                    sender_uuid,
-                    sender_e164: _,
-                    device_id,
-                    mut message,
-                } = sealed_sender_decrypt(
-                    ciphertext,
-                    &self.trust_roots,
-                    Timestamp::from_epoch_millis(envelope.client_timestamp()),
-                    None,
-                    self.local_address.clone(),
-                    &mut self.protocol_store.clone(),
-                    &mut self.protocol_store.clone(),
-                    &mut self.protocol_store.clone(),
-                    &mut self.protocol_store.clone(),
-                    &mut self.protocol_store.clone(),
                     &mut self.protocol_store,
+                    csprng,
                 )
                 .await?;
-
-                let Some(sender) =
-                    ServiceId::parse_from_service_id_string(&sender_uuid)
-                else {
-                    return Err(
-                        SignalProtocolError::InvalidSealedSenderMessage(
-                            "invalid sender UUID".to_string(),
-                        )
-                        .into(),
-                    );
-                };
-
-                let needs_receipt = if source_service_id.is_some() {
-                    tracing::warn!(?envelope, "Received an unidentified delivery over an identified channel.  Marking needs_receipt=false");
-                    false
-                } else {
-                    true
-                };
-
-                if sender.kind() == ServiceIdKind::Pni {
-                    tracing::warn!(
-                        "sealed sender used for PNI; ignoring invalid message"
-                    );
-                    return Err(ServiceError::InvalidFrame {
-                        reason: "sealed sender used for PNI",
-                    });
-                }
-
-                strip_padding(&mut message)?;
-
-                DecryptedPayload {
-                    data: message,
-                    sender,
-                    sender_device: device_id,
-                    was_plaintext: false,
-                    unidentified_sender: true,
-                    needs_receipt,
-                }
+                Ok(decrypted.plaintext)
             },
-            _ => {
-                // else
-                return Err(ServiceError::InvalidFrame {
-                    reason: "envelope has unknown type",
-                });
-            },
-        };
-
-        let message = crate::proto::Content::decode(parts.data.as_slice())?;
-        let pni_verified = if let Some(msg) = &message.pni_signature_message {
-            self.verify_pni_signature(parts.sender, parts.sender_device, msg)
+            CiphertextMessageType::SenderKey => {
+                group_decrypt(
+                    message.ciphertext,
+                    &mut self.protocol_store,
+                    &sender,
+                )
                 .await
-        } else {
-            None
-        };
-        let metadata = Metadata {
-            destination: destination_service_id,
-            sender: parts.sender,
-            sender_device: parts.sender_device,
-            client_timestamp: client_timestamp?,
-            server_timestamp: server_timestamp?,
-            needs_receipt: parts.needs_receipt,
-            unidentified_sender: parts.unidentified_sender,
-            was_plaintext: parts.was_plaintext,
-            server_guid,
-            pni_verified,
-        };
-        Ok(Plaintext { metadata, message })
+            },
+            // Should contain a DecryptionErrorMessage.
+            CiphertextMessageType::Plaintext => {
+                let content = PlaintextContent::try_from(message.ciphertext)?;
+                Ok(content.body().to_vec())
+            },
+        }
     }
 
     /// Starts sessions with the recipient's devices, except where there is a
@@ -573,22 +544,19 @@ where
     }
 
     #[tracing::instrument(
-        skip(address, unidentified_access, content, csprng),
+        skip(address, unidentified_access, message, csprng),
         fields(
             address = %address,
             with_unidentified_access = unidentified_access.is_some(),
-            content_length = content.len(),
         )
     )]
     pub(crate) async fn encrypt<R: Rng + CryptoRng>(
         &mut self,
         address: &ProtocolAddress,
         unidentified_access: Option<&SenderCertificate>,
-        content: &[u8],
+        message: &OutgoingMessage,
         csprng: &mut R,
     ) -> Result<OutgoingPushMessage, ServiceError> {
-        let mut rng = rng();
-
         let session_record = self
             .protocol_store
             .load_session(address)
@@ -613,62 +581,155 @@ where
             )))?;
         }
 
-        let padded_content =
-            add_padding(session_record.session_version()?, content)?;
+        let ciphertext = match &message.body {
+            OutgoingBody::Content(content) => {
+                message_encrypt(
+                    &add_padding(session_record.session_version()?, content)?,
+                    address,
+                    &self.local_address,
+                    &mut self.protocol_store.clone(),
+                    &mut self.protocol_store,
+                    SystemTime::now(),
+                    csprng,
+                )
+                .await?
+            },
+            OutgoingBody::RetryRequest(request) => {
+                CiphertextMessage::PlaintextContent(request.clone())
+            },
+        };
 
-        if let Some(unindentified_access) = unidentified_access {
-            let destination_registration_id =
-                session_record.remote_registration_id()?;
-
-            let message = sealed_sender_encrypt(
+        use crate::proto::envelope::Type;
+        let (r#type, content) = if let Some(certificate) = unidentified_access {
+            let usmc = UnidentifiedSenderMessageContent::new(
+                ciphertext.message_type(),
+                certificate.clone(),
+                ciphertext.serialize().to_vec(),
+                ContentHint::Default,
+                None,
+            )?;
+            let sealed = sealed_sender_encrypt_from_usmc(
                 address,
-                unindentified_access,
-                &padded_content,
-                &mut self.protocol_store.clone(),
-                &mut self.protocol_store,
-                SystemTime::now(),
+                &usmc,
+                &self.protocol_store,
                 csprng,
             )
             .await?;
-
-            use crate::proto::envelope::Type;
-            Ok(OutgoingPushMessage {
-                r#type: Type::UnidentifiedSender as u32,
-                destination_device_id: address.device_id(),
-                destination_registration_id,
-                content: BASE64_RELAXED.encode(message),
-            })
+            (Type::UnidentifiedSender, BASE64_RELAXED.encode(sealed))
         } else {
-            let message = message_encrypt(
-                &padded_content,
-                address,
-                &self.local_address,
-                &mut self.protocol_store.clone(),
-                &mut self.protocol_store.clone(),
-                SystemTime::now(),
-                &mut rng,
-            )
-            .await?;
-
-            let destination_registration_id =
-                session_record.remote_registration_id()?;
-
-            let body = BASE64_RELAXED.encode(message.serialize());
-
-            use crate::proto::envelope::Type;
-            let message_type = match message.message_type() {
+            let r#type = match ciphertext.message_type() {
                 CiphertextMessageType::PreKey => Type::PrekeyMessage,
                 CiphertextMessageType::Whisper => Type::DoubleRatchet,
-                t => panic!("Bad type: {:?}", t),
-            } as u32;
-            Ok(OutgoingPushMessage {
-                r#type: message_type,
-                destination_device_id: address.device_id(),
-                destination_registration_id,
-                content: body,
-            })
-        }
+                CiphertextMessageType::Plaintext => Type::PlaintextContent,
+                CiphertextMessageType::SenderKey => {
+                    unreachable!("message_encrypt makes none")
+                },
+            };
+            (r#type, BASE64_RELAXED.encode(ciphertext.serialize()))
+        };
+        Ok(OutgoingPushMessage {
+            r#type: r#type as u32,
+            destination_device_id: address.device_id(),
+            destination_registration_id: session_record
+                .remote_registration_id()?,
+            content,
+        })
     }
+}
+
+/// A message whose sender is known, but which isn't decrypted yet.
+struct ReceivedMessage<'a> {
+    sender: ServiceId,
+    sender_device: DeviceId,
+    message_type: CiphertextMessageType,
+    ciphertext: &'a [u8],
+    content_hint: ContentHint,
+    group_id: Option<&'a [u8]>,
+}
+
+impl<'a> ReceivedMessage<'a> {
+    fn sealed(
+        usmc: &'a UnidentifiedSenderMessageContent,
+    ) -> Result<Self, ServiceError> {
+        let certificate = usmc.sender()?;
+        let Some(sender @ ServiceId::Aci(_)) =
+            ServiceId::parse_from_service_id_string(certificate.sender_uuid()?)
+        else {
+            return Err(ServiceError::InvalidFrame {
+                reason: "sealed sender is not an ACI",
+            });
+        };
+        Ok(Self {
+            sender,
+            sender_device: certificate.sender_device_id()?,
+            message_type: usmc.msg_type()?,
+            ciphertext: usmc.contents()?,
+            content_hint: usmc.content_hint()?,
+            group_id: usmc.group_id()?,
+        })
+    }
+
+    /// [`ServiceError::DecryptionFailed`], if it can help to ask the sender
+    /// for the message again.
+    fn failed(
+        self,
+        error: SignalProtocolError,
+        timestamp: u64,
+    ) -> ServiceError {
+        // We had the message already, or our own store has failed.
+        if matches!(
+            error,
+            SignalProtocolError::DuplicatedMessage(..)
+                | SignalProtocolError::ApplicationCallbackError(..)
+        ) {
+            return error.into();
+        }
+        // Fails for what isn't a message at all.
+        let Ok(request) = DecryptionErrorMessage::for_original(
+            self.ciphertext,
+            self.message_type,
+            Timestamp::from_epoch_millis(timestamp),
+            self.sender_device.into(),
+        ) else {
+            return error.into();
+        };
+        ServiceError::DecryptionFailed(Box::new(DecryptionFailure {
+            error,
+            sender: self.sender,
+            sender_device: self.sender_device,
+            timestamp,
+            content_hint: self.content_hint,
+            group_id: self.group_id.map(<[u8]>::to_vec),
+            retry_request: crate::proto::Content {
+                content: Some(
+                    crate::proto::content::Content::DecryptionErrorMessage(
+                        request.serialized().to_vec(),
+                    ),
+                ),
+                ..Default::default()
+            },
+        }))
+    }
+}
+
+/// A message from a known sender that we couldn't decrypt, but that they may
+/// be able to send again.
+#[derive(Debug, thiserror::Error)]
+#[error("could not decrypt a message from device {sender_device}: {error}")]
+pub struct DecryptionFailure {
+    #[source]
+    pub error: SignalProtocolError,
+    pub sender: ServiceId,
+    pub sender_device: DeviceId,
+    /// When the message was sent, in milliseconds.
+    pub timestamp: u64,
+    /// Whether the sender can send it again.
+    pub content_hint: ContentHint,
+    /// The group it was sent to, if the sender said so.
+    pub group_id: Option<Vec<u8>>,
+    /// Asks the sender to send it again, through
+    /// [`MessageSender::send_content`](crate::sender::MessageSender::send_content).
+    pub retry_request: crate::proto::Content,
 }
 
 struct Plaintext {
@@ -719,198 +780,15 @@ pub async fn get_preferred_protocol_address<S: SessionStore>(
     Ok(address)
 }
 
-/// Error thrown when the sealed sending decryption fails.
-///
-/// The USMC sender field is only populated when the USMC could be validated against the trust roots;
-/// hence the sender information can be trusted, give or take an active attacker on the Signal
-/// side.
-#[derive(thiserror::Error)]
-#[error("error: {inner}, usmc: {}", sender.is_some())]
-pub struct SealedSenderDecryptionError {
-    pub inner: SignalProtocolError,
-    pub sender: Option<ProtocolAddress>,
-}
-
-impl fmt::Debug for SealedSenderDecryptionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SealedSenderDecryptionError")
-            .field("inner", &self.inner)
-            .field("sender", &self.sender)
-            .finish()
-    }
-}
-
-impl From<SignalProtocolError> for SealedSenderDecryptionError {
-    fn from(e: SignalProtocolError) -> Self {
-        SealedSenderDecryptionError {
-            inner: e,
-            sender: None,
-        }
-    }
-}
-
-/// Decrypt a Sealed Sender message `ciphertext` in either the v1 or v2 format, validate its sender
-/// certificate, and then decrypt the inner message payload.
-///
-/// This method calls [`sealed_sender_decrypt_to_usmc`] to extract the sender information, including
-/// the embedded [`SenderCertificate`]. The sender certificate (signed by the [`ServerCertificate`])
-/// is then validated against the `trust_root` baked into the client to ensure that the sender's
-/// identity was not forged.
-#[allow(clippy::too_many_arguments)]
-#[tracing::instrument(
-    skip(
-        ciphertext,
-        trust_roots,
-        identity_store,
-        session_store,
-        pre_key_store,
-        signed_pre_key_store,
-        sender_key_store,
-        kyber_pre_key_store
-    ),
-    fields(
-        ciphertext = ciphertext.len(),
-    )
-)]
-async fn sealed_sender_decrypt(
-    ciphertext: &[u8],
-    trust_roots: &[PublicKey],
-    timestamp: Timestamp,
-    local_e164: Option<String>,
-    local_address: ProtocolAddress,
-    identity_store: &mut dyn IdentityKeyStore,
-    session_store: &mut dyn SessionStore,
-    pre_key_store: &mut dyn PreKeyStore,
-    signed_pre_key_store: &mut dyn SignedPreKeyStore,
-    sender_key_store: &mut dyn SenderKeyStore,
-    kyber_pre_key_store: &mut dyn KyberPreKeyStore,
-) -> Result<SealedSenderDecryptionResult, SealedSenderDecryptionError> {
-    let usmc =
-        sealed_sender_decrypt_to_usmc(ciphertext, identity_store).await?;
-
-    if !usmc
-        .sender()?
-        .validate_with_trust_roots(trust_roots, timestamp)?
-    {
-        return Err(SignalProtocolError::InvalidSealedSenderMessage(
-            "trust root validation failed".to_string(),
-        )
-        .into());
-    }
-
-    let local_service_id =
-        ServiceId::parse_from_service_id_string(local_address.name())
-            .expect("valid protocol address name");
-    let is_local_uuid = local_service_id.raw_uuid()
-        == usmc
-            .sender()?
-            .sender_uuid()?
-            .parse::<Uuid>()
-            // Validity checked inside certificate checker
-            .expect("valid uuid");
-
-    let is_local_e164 = match (local_e164, usmc.sender()?.sender_e164()?) {
-        (Some(l), Some(s)) => l == s,
-        (_, _) => false,
-    };
-
-    if (is_local_e164 || is_local_uuid)
-        && usmc.sender()?.sender_device_id()? == local_address.device_id()
-    {
-        return Err(SignalProtocolError::SealedSenderSelfSend.into());
-    }
-
-    let remote_address = ProtocolAddress::new(
-        usmc.sender()?.sender_uuid()?.to_string(),
-        usmc.sender()?.sender_device_id()?,
-    );
-
-    sealed_sender_decrypt_with_validated_usmc(
-        &usmc,
-        &remote_address,
-        &local_address,
-        identity_store,
-        session_store,
-        pre_key_store,
-        signed_pre_key_store,
-        sender_key_store,
-        kyber_pre_key_store,
-    )
-    .await
-    .map_err(|inner| SealedSenderDecryptionError {
-        inner,
-        sender: Some(remote_address),
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn sealed_sender_decrypt_with_validated_usmc(
-    usmc: &UnidentifiedSenderMessageContent,
-    remote_address: &ProtocolAddress,
-    local_address: &ProtocolAddress,
-    identity_store: &mut dyn IdentityKeyStore,
-    session_store: &mut dyn SessionStore,
-    pre_key_store: &mut dyn PreKeyStore,
-    signed_pre_key_store: &mut dyn SignedPreKeyStore,
-    sender_key_store: &mut dyn SenderKeyStore,
-    kyber_pre_key_store: &mut dyn KyberPreKeyStore,
-) -> Result<SealedSenderDecryptionResult, SignalProtocolError> {
-    let mut rng = rng();
-
-    let message = match usmc.msg_type()? {
-        CiphertextMessageType::Whisper => {
-            let ctext = SignalMessage::try_from(usmc.contents()?)?;
-            message_decrypt_signal(
-                &ctext,
-                remote_address,
-                local_address,
-                session_store,
-                identity_store,
-                &mut rng,
-            )
-            .await?
-        },
-        CiphertextMessageType::PreKey => {
-            let ctext = PreKeySignalMessage::try_from(usmc.contents()?)?;
-            message_decrypt_prekey(
-                &ctext,
-                remote_address,
-                local_address,
-                session_store,
-                identity_store,
-                pre_key_store,
-                signed_pre_key_store,
-                kyber_pre_key_store,
-                &mut rng,
-            )
-            .await?
-            .plaintext
-        },
-        CiphertextMessageType::SenderKey => {
-            group_decrypt(usmc.contents()?, sender_key_store, remote_address)
-                .await?
-        },
-        CiphertextMessageType::Plaintext => {
-            // Sealed sender envelope wrapping a PlaintextContent.
-            // Should contain a DecryptionErrorMessage.
-            let plaintext_content =
-                PlaintextContent::try_from(usmc.contents()?)?;
-            plaintext_content.body().to_vec()
-        },
-    };
-
-    Ok(SealedSenderDecryptionResult {
-        sender_uuid: usmc.sender()?.sender_uuid()?.to_string(),
-        sender_e164: usmc.sender()?.sender_e164()?.map(|s| s.to_string()),
-        device_id: usmc.sender()?.sender_device_id()?,
-        message,
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use libsignal_protocol::SessionRecord;
+
     use super::*;
-    use crate::test_people::Person;
+    use crate::{
+        content::ContentBody,
+        test_people::{text_message, Person},
+    };
 
     /// Two people who each encrypt on a session that the other has archived:
     /// Bob started his although Alice's had arrived.
@@ -997,5 +875,84 @@ mod tests {
             before.alice_base_key().unwrap(),
             after.alice_base_key().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_message_that_cannot_be_opened_can_be_asked_for_again() {
+        for sealed in [false, true] {
+            let (mut alice, mut bob) =
+                (Person::new().await, Person::new().await);
+            alice.start_session(&bob).await;
+            let hello = alice.write(&bob, "hello").await;
+            bob.read(hello).await.unwrap();
+            let reply = bob.write(&alice, "hello").await;
+            alice.read(reply).await.unwrap();
+
+            // Bob loses his session.
+            bob.store
+                .store_session(&alice.address, &SessionRecord::new_fresh())
+                .await
+                .unwrap();
+            let message = text_message("lost", 1234);
+            let lost = alice.send(&bob, &message, sealed).await;
+            let Err(ServiceError::DecryptionFailed(failure)) =
+                bob.read(lost).await
+            else {
+                panic!("opened without a session");
+            };
+            assert_eq!(failure.sender, alice.service_id());
+            assert_eq!(failure.sender_device, alice.address.device_id());
+            assert_eq!(failure.timestamp, 1234);
+
+            // As the sender does, to know the registration ID.
+            bob.start_session(&alice).await;
+            let request =
+                OutgoingMessage::new(&failure.retry_request, 1234, false)
+                    .unwrap();
+            let envelope = bob.send(&alice, &request, sealed).await;
+            let opened = alice.cipher.open_envelope(envelope, &mut rng()).await;
+            let content = opened.unwrap().unwrap();
+            assert_eq!(content.metadata.sender, bob.service_id());
+            assert!(content.metadata.was_plaintext);
+            let ContentBody::DecryptionErrorMessage(request) = content.body
+            else {
+                panic!("not a retry request");
+            };
+            assert_eq!(request.timestamp(), 1234);
+            assert_eq!(
+                request.device_id(),
+                u32::from(alice.address.device_id())
+            );
+            let ratchet_key =
+                PublicKey::deserialize(request.ratchet_key()).unwrap();
+            let session = alice.session(&bob).await;
+            assert!(session.current_ratchet_key_matches(&ratchet_key).unwrap());
+
+            alice.store.archive_session(&bob.address).await.unwrap();
+            alice.start_session(&bob).await;
+            let again = alice.send(&bob, &message, sealed).await;
+            assert_eq!(bob.read(again).await.unwrap(), "lost");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_that_came_twice_is_not_asked_for() {
+        for sealed in [false, true] {
+            let (mut alice, mut bob) =
+                (Person::new().await, Person::new().await);
+            alice.start_session(&bob).await;
+            let message = text_message("hello", 1234);
+            let envelope = alice.send(&bob, &message, sealed).await;
+            bob.read(envelope.clone()).await.unwrap();
+
+            let error = bob.read(envelope).await.unwrap_err();
+
+            assert!(matches!(
+                error,
+                ServiceError::SignalProtocolError(
+                    SignalProtocolError::DuplicatedMessage(..)
+                )
+            ));
+        }
     }
 }
