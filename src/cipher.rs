@@ -361,7 +361,8 @@ where
             if source_service_id.is_some() {
                 tracing::warn!(?envelope, "Received an unidentified delivery over an identified channel.  Marking needs_receipt=false");
             }
-            usmc = self.unseal(ciphertext, envelope.client_timestamp()).await?;
+            // Not the sender's time, as their clock can be wrong.
+            usmc = self.unseal(ciphertext, envelope.server_timestamp()).await?;
             ReceivedMessage::sealed(&usmc)?
         } else {
             let Some(sender) = source_service_id else {
@@ -799,7 +800,7 @@ mod tests {
     use crate::{
         content::ContentBody,
         proto::{DataMessage, GroupContextV2},
-        test_people::{text_message, Person},
+        test_people::{text_message, Person, CERTIFICATE_ENDS},
     };
 
     /// Two people who each encrypt on a session that the other has archived:
@@ -933,6 +934,19 @@ mod tests {
             alice.start_session(&bob).await;
             let again = alice.send(&bob, &message, sealed).await;
             assert_eq!(bob.read(again).await.unwrap(), "lost");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_ends_at_the_time_of_the_server() {
+        let (mut alice, mut bob) = Person::two_with_a_session().await;
+        for (server_timestamp, opens) in
+            [(CERTIFICATE_ENDS, true), (CERTIFICATE_ENDS + 1, false)]
+        {
+            let message = text_message("hello", 2 * CERTIFICATE_ENDS);
+            let mut envelope = alice.send(&bob, &message, true).await;
+            envelope.server_timestamp = Some(server_timestamp);
+            assert_eq!(bob.read(envelope).await.is_ok(), opens);
         }
     }
 

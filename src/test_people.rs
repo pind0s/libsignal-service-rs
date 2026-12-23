@@ -32,6 +32,9 @@ use crate::{
 
 type Result<T, E = SignalProtocolError> = std::result::Result<T, E>;
 
+/// When the certificates end that people send sealed messages with.
+pub(crate) const CERTIFICATE_ENDS: u64 = 1_000_000;
+
 pub(crate) struct Person {
     pub(crate) address: ProtocolAddress,
     pub(crate) store: MemoryStore,
@@ -160,7 +163,7 @@ impl Person {
             None,
             *self.bundle.identity_key().unwrap().public_key(),
             self.address.device_id(),
-            Timestamp::from_epoch_millis(u64::MAX),
+            Timestamp::from_epoch_millis(CERTIFICATE_ENDS),
             server_certificate,
             &server.private_key,
             &mut rng,
