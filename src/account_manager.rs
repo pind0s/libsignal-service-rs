@@ -83,6 +83,10 @@ pub struct Profile {
     pub about_emoji: Option<String>,
     pub avatar: Option<String>,
     pub unrestricted_unidentified_access: bool,
+    /// Still encrypted, for writing the profile back.
+    pub payment_address: Option<Vec<u8>>,
+    /// Still encrypted, for writing the profile back.
+    pub phone_number_sharing: Option<Vec<u8>>,
 }
 
 impl AccountManager {
@@ -524,44 +528,6 @@ impl AccountManager {
             .collect()
     }
 
-    /// Upload a profile
-    ///
-    /// Panics if no `profile_key` was set.
-    ///
-    /// Convenience method for
-    /// ```ignore
-    /// manager.upload_versioned_profile::<std::io::Cursor<Vec<u8>>, _>(uuid, name, about, about_emoji, _)
-    /// ```
-    /// in which the `retain_avatar` parameter sets whether to remove (`false`) or retain (`true`) the
-    /// currently set avatar.
-    pub async fn upload_versioned_profile_without_avatar<
-        R: Rng + CryptoRng,
-        S: AsRef<str>,
-    >(
-        &mut self,
-        aci: libsignal_protocol::Aci,
-        name: ProfileName<S>,
-        about: Option<String>,
-        about_emoji: Option<String>,
-        retain_avatar: bool,
-        csprng: &mut R,
-    ) -> Result<(), ProfileManagerError> {
-        self.upload_versioned_profile::<std::io::Cursor<Vec<u8>>, _, _>(
-            aci,
-            name,
-            about,
-            about_emoji,
-            if retain_avatar {
-                AvatarWrite::RetainAvatar
-            } else {
-                AvatarWrite::NoAvatar
-            },
-            csprng,
-        )
-        .await?;
-        Ok(())
-    }
-
     pub async fn retrieve_profile(
         &mut self,
         address: Aci,
@@ -580,56 +546,36 @@ impl AccountManager {
 
     /// Upload a profile
     ///
+    /// The server replaces the whole profile, so start from the one
+    /// [`AccountManager::retrieve_profile`] gives. What happens to the avatar
+    /// is up to `avatar`.
+    ///
     /// Panics if no `profile_key` was set.
     ///
-    /// Returns the avatar url path.
-    pub async fn upload_versioned_profile<
-        's,
-        C: std::io::Read + Send + 's,
-        R: Rng + CryptoRng,
-        S: AsRef<str>,
-    >(
+    /// Returns the path of the avatar the profile has now.
+    pub async fn upload_versioned_profile<R: Rng + CryptoRng>(
         &mut self,
-        aci: libsignal_protocol::Aci,
-        name: ProfileName<S>,
-        about: Option<String>,
-        about_emoji: Option<String>,
-        avatar: AvatarWrite<&'s mut C>,
+        aci: Aci,
+        profile: &Profile,
+        avatar: AvatarWrite,
         csprng: &mut R,
     ) -> Result<Option<String>, ProfileManagerError> {
         let profile_key =
             self.profile_key.expect("set profile key in AccountManager");
         let profile_cipher = ProfileCipher::new(profile_key);
-
-        // Profile encryption
-        let name = profile_cipher.encrypt_name(name.as_ref(), csprng)?;
-        let about = about.unwrap_or_default();
-        let about = profile_cipher.encrypt_about(about, csprng)?;
-        let about_emoji = about_emoji.unwrap_or_default();
-        let about_emoji = profile_cipher.encrypt_emoji(about_emoji, csprng)?;
-
-        // If avatar -> upload
-        if matches!(avatar, AvatarWrite::NewAvatar(_)) {
-            // FIXME ProfileCipherOutputStream.java
-            // It's just AES GCM, but a bit of work to decently implement it with a stream.
-            unimplemented!("Setting avatar requires ProfileCipherStream")
+        let write = profile_cipher.encrypt(aci, profile, &avatar, csprng)?;
+        let form = self.websocket.write_profile(&write).await?;
+        match avatar {
+            AvatarWrite::NewAvatar(avatar) => {
+                let form = form.ok_or(ServiceError::InvalidFrame {
+                    reason: "no upload form for the new avatar",
+                })?;
+                let avatar = profile_cipher.encrypt_avatar(avatar, csprng)?;
+                Ok(Some(self.service.upload_to_cdn0(form, avatar).await?))
+            },
+            AvatarWrite::RetainAvatar => Ok(profile.avatar.clone()),
+            AvatarWrite::NoAvatar => Ok(None),
         }
-
-        let profile_key = profile_cipher.into_inner();
-        let commitment = profile_key.get_commitment(aci);
-        let profile_key_version = profile_key.get_profile_key_version(aci);
-
-        Ok(self
-            .websocket
-            .write_profile::<C, S>(
-                &profile_key_version,
-                &name,
-                &about,
-                &about_emoji,
-                &commitment,
-                avatar,
-            )
-            .await?)
     }
 
     /// Set profile attributes

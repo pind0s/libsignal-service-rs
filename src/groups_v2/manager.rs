@@ -366,17 +366,9 @@ impl<C: CredentialsCache> GroupsManager<C> {
             .identified_push_service
             .get_group_avatar_upload_form(authorization)
             .await?;
-        let key = form.key.clone();
-        // Group avatars live at the CDN's root; the key carries the path.
         self.identified_push_service
-            .upload_to_cdn0(
-                "",
-                form.into(),
-                "file".into(),
-                std::io::Cursor::new(ciphertext),
-            )
-            .await?;
-        Ok(key)
+            .upload_to_cdn0(form.into(), ciphertext)
+            .await
     }
 
     #[tracing::instrument(

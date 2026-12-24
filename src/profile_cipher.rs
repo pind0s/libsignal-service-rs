@@ -1,11 +1,12 @@
-use std::convert::TryInto;
-
 use aes_gcm::{aead::Aead, AeadInOut, Aes256Gcm, KeyInit};
+use libsignal_protocol::Aci;
 use rand::{CryptoRng, RngCore};
 use zkgroup::profiles::ProfileKey;
 
 use crate::{
-    profile_name::ProfileName, websocket::profile::SignalServiceProfile,
+    profile_name::ProfileName,
+    push_service::AvatarWrite,
+    websocket::profile::{SignalServiceProfile, SignalServiceProfileWrite},
     Profile,
 };
 
@@ -91,7 +92,15 @@ impl ProfileCipher {
         csprng: &mut R,
     ) -> Result<Vec<u8>, ProfileCipherError> {
         let _len = pad_plaintext(&mut bytes, padding_brackets)?;
+        self.encrypt_avatar(bytes, csprng)
+    }
 
+    /// Unlike the other fields, an avatar isn't padded.
+    pub fn encrypt_avatar<R: RngCore + CryptoRng>(
+        &self,
+        mut bytes: Vec<u8>,
+        csprng: &mut R,
+    ) -> Result<Vec<u8>, ProfileCipherError> {
         let cipher = Aes256Gcm::new(&self.profile_key.get_bytes().into());
         let mut nonce = [0u8; 12];
         csprng.fill_bytes(&mut nonce);
@@ -110,15 +119,7 @@ impl ProfileCipher {
         &self,
         bytes: impl AsRef<[u8]>,
     ) -> Result<Vec<u8>, ProfileCipherError> {
-        let bytes = bytes.as_ref();
-        let nonce: [u8; 12] = bytes[0..12]
-            .try_into()
-            .expect("fixed length nonce material");
-        let cipher = Aes256Gcm::new(&self.profile_key.get_bytes().into());
-
-        let mut plaintext = cipher
-            .decrypt(&nonce.into(), &bytes[12..])
-            .map_err(|_| ProfileCipherError::EncryptionError)?;
+        let mut plaintext = self.decrypt_avatar(bytes.as_ref())?;
 
         // Unpad
         let len = plaintext
@@ -137,20 +138,16 @@ impl ProfileCipher {
         &self,
         encrypted_profile: SignalServiceProfile,
     ) -> Result<Profile, ProfileCipherError> {
-        let name = encrypted_profile
-            .name
-            .as_ref()
+        // Some apps send an empty field for one that isn't there.
+        let field = |data: Option<Vec<u8>>| data.filter(|it| !it.is_empty());
+        let name = field(encrypted_profile.name)
             .map(|data| self.decrypt_name(data))
             .transpose()?
             .flatten();
-        let about = encrypted_profile
-            .about
-            .as_ref()
+        let about = field(encrypted_profile.about)
             .map(|data| self.decrypt_about(data))
             .transpose()?;
-        let about_emoji = encrypted_profile
-            .about_emoji
-            .as_ref()
+        let about_emoji = field(encrypted_profile.about_emoji)
             .map(|data| self.decrypt_emoji(data))
             .transpose()?;
 
@@ -161,6 +158,37 @@ impl ProfileCipher {
             avatar: encrypted_profile.avatar,
             unrestricted_unidentified_access: encrypted_profile
                 .unrestricted_unidentified_access,
+            payment_address: encrypted_profile.payment_address,
+            phone_number_sharing: encrypted_profile.phone_number_sharing,
+        })
+    }
+
+    /// What to send for the server to have this profile, and this avatar.
+    pub(crate) fn encrypt<R: RngCore + CryptoRng>(
+        &self,
+        aci: Aci,
+        profile: &Profile,
+        avatar: &AvatarWrite,
+        csprng: &mut R,
+    ) -> Result<SignalServiceProfileWrite, ProfileCipherError> {
+        let name = profile
+            .name
+            .as_ref()
+            .map_or(ProfileName::<&str>::empty(), ProfileName::as_ref);
+        let about = profile.about.clone().unwrap_or_default();
+        let about_emoji = profile.about_emoji.clone().unwrap_or_default();
+        let version = self.profile_key.get_profile_key_version(aci);
+        let commitment = self.profile_key.get_commitment(aci);
+        Ok(SignalServiceProfileWrite {
+            version: hex::encode(version.bytes),
+            name: self.encrypt_name(name, csprng)?,
+            about: self.encrypt_about(about, csprng)?,
+            about_emoji: self.encrypt_emoji(about_emoji, csprng)?,
+            payment_address: profile.payment_address.clone(),
+            phone_number_sharing: profile.phone_number_sharing.clone(),
+            avatar: *avatar != AvatarWrite::NoAvatar,
+            same_avatar: *avatar == AvatarWrite::RetainAvatar,
+            commitment: zkgroup::serialize(&commitment),
         })
     }
 
@@ -168,7 +196,12 @@ impl ProfileCipher {
         &self,
         bytes: &[u8],
     ) -> Result<Vec<u8>, ProfileCipherError> {
-        self.decrypt_and_unpad(bytes)
+        let (nonce, ciphertext) = bytes
+            .split_first_chunk::<12>()
+            .ok_or(ProfileCipherError::EncryptionError)?;
+        Aes256Gcm::new(&self.profile_key.get_bytes().into())
+            .decrypt(nonce.into(), ciphertext)
+            .map_err(|_| ProfileCipherError::EncryptionError)
     }
 
     pub fn encrypt_name<'inp, R: RngCore + CryptoRng>(
@@ -239,8 +272,71 @@ impl ProfileCipher {
 mod tests {
     use super::*;
     use crate::profile_name::ProfileName;
+    use base64::prelude::*;
     use rand::Rng;
+    use serde_json::json;
     use zkgroup::profiles::ProfileKey;
+
+    #[test]
+    fn a_profile_goes_back_to_the_server_with_all_it_had() {
+        let aci = Aci::from(uuid::Uuid::from_u128(1));
+        let cipher = ProfileCipher::new(ProfileKey::create([5; 32]));
+        let mut rng = rand::rng();
+        let name = ProfileName::<&str> {
+            given_name: "Sam",
+            family_name: Some("Lee"),
+        };
+        let encrypted = cipher.encrypt_name(&name, &mut rng).unwrap();
+        // As the server sends it.
+        let mut sent = json!({
+            "name": BASE64_STANDARD.encode(encrypted),
+            "about": null,
+            "aboutEmoji": "",
+            "avatar": "profiles/old",
+            "paymentAddress": "cGF5bWVudA==",
+            "phoneNumberSharing": "c2hhcmluZw==",
+            "capabilities": {},
+        });
+        let read = |json: &serde_json::Value| {
+            let profile = serde_json::from_value(json.clone()).unwrap();
+            cipher.decrypt(profile).unwrap()
+        };
+
+        let mut profile = read(&sent);
+        assert_eq!(profile.name.as_ref().unwrap().as_ref(), name);
+        assert_eq!((&profile.about, &profile.about_emoji), (&None, &None));
+        profile.about = Some("Hiking".into());
+        for (avatar, told) in [
+            (AvatarWrite::RetainAvatar, (true, true)),
+            (AvatarWrite::NewAvatar(vec![1]), (true, false)),
+            (AvatarWrite::NoAvatar, (false, false)),
+        ] {
+            let write =
+                cipher.encrypt(aci, &profile, &avatar, &mut rng).unwrap();
+            assert_eq!((write.avatar, write.same_avatar), told);
+            let write = serde_json::to_value(write).unwrap();
+            for field in ["paymentAddress", "phoneNumberSharing"] {
+                assert_eq!(write[field], sent[field]);
+            }
+            for field in ["name", "about", "aboutEmoji"] {
+                sent[field] = write[field].clone();
+            }
+            let written = read(&sent);
+            assert_eq!(written.name, profile.name);
+            assert_eq!(written.about, profile.about);
+            assert_eq!(written.about_emoji.as_deref(), Some(""));
+        }
+    }
+
+    #[test]
+    fn an_avatar_keeps_its_last_zeros() {
+        let cipher = ProfileCipher::new(ProfileKey::create([5; 32]));
+        let sealed = cipher
+            .encrypt_avatar(vec![1, 0, 0], &mut rand::rng())
+            .unwrap();
+        assert_eq!(cipher.decrypt_avatar(&sealed).unwrap(), [1, 0, 0]);
+        assert!(cipher.decrypt_avatar(&sealed[..5]).is_err());
+    }
 
     #[test]
     fn roundtrip_name() {

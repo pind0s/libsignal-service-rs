@@ -13,7 +13,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 use tokio::sync::watch;
-use tracing::{debug, trace};
+use tracing::trace;
 use url::Url;
 
 use crate::{
@@ -21,7 +21,7 @@ use crate::{
     proto::AttachmentPointer, push_service::HttpAuthOverride,
 };
 
-use super::{PushService, ServiceError};
+use super::{PushService, ServiceError, SignalServiceResponse};
 
 const UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -362,20 +362,16 @@ impl PushService {
         }
     }
 
-    #[tracing::instrument(skip(self, upload_attributes, reader))]
-    pub async fn upload_to_cdn0(
-        &mut self,
-        path: &str,
+    /// Returns the key the server chose, which is where the file is.
+    #[tracing::instrument(skip_all)]
+    pub(crate) async fn upload_to_cdn0(
+        &self,
         upload_attributes: AttachmentV2UploadAttributes,
-        filename: String,
-        mut reader: impl Read + Send,
-    ) -> Result<(), ServiceError> {
-        let mut buf = Vec::new();
-        reader
-            .read_to_end(&mut buf)
-            .expect("infallible Read instance");
-        let content_length = buf.len() as u64;
-        let (body, progress) = upload_body(buf);
+        content: Vec<u8>,
+    ) -> Result<String, ServiceError> {
+        let content_length = content.len() as u64;
+        let (body, progress) = upload_body(content);
+        let key = upload_attributes.key.clone();
 
         // Amazon S3 expects multipart fields in a very specific order
         // DO NOT CHANGE THIS (or do it, but feel the wrath of the gods)
@@ -392,24 +388,22 @@ impl PushService {
                 "file",
                 Part::stream_with_length(body, content_length)
                     .mime_str("application/octet-stream")?
-                    .file_name(filename),
+                    .file_name("file"),
             );
 
         let request = self
             .request(
                 Method::POST,
-                Endpoint::cdn(0, path),
-                HttpAuthOverride::NoOverride,
+                Endpoint::cdn(0, ""),
+                HttpAuthOverride::Unidentified,
             )?
             .multipart(form);
-        let response = self
-            .send_upload(request, progress)
+        self.send_upload(request, progress)
             .await?
-            .error_for_status()?;
+            .service_error_for_status()
+            .await?;
 
-        debug!("HyperPushService::PUT response: {:?}", response);
-
-        Ok(())
+        Ok(key)
     }
 
     #[tracing::instrument(skip(self, content))]

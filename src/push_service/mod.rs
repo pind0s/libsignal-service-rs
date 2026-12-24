@@ -52,8 +52,8 @@ pub enum HttpAuthOverride {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub enum AvatarWrite<C> {
-    NewAvatar(C),
+pub enum AvatarWrite {
+    NewAvatar(Vec<u8>),
     RetainAvatar,
     NoAvatar,
 }

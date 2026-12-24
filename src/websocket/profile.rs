@@ -1,12 +1,13 @@
 use libsignal_protocol::Aci;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use zkgroup::profiles::{ProfileKeyCommitment, ProfileKeyVersion};
 
 use crate::{
     content::ServiceError,
-    push_service::response::SignalServiceResponse,
-    push_service::AvatarWrite,
+    push_service::response::{
+        optional_json_or_unhandled, SignalServiceResponse,
+    },
+    push_service::AttachmentV2UploadAttributes,
     utils::{serde_base64, serde_optional_base64},
     websocket::{self, account::DeviceCapabilities, SignalWebSocket},
 };
@@ -55,10 +56,11 @@ pub struct SignalServiceProfile {
     pub about: Option<Vec<u8>>,
     #[serde(default, with = "serde_optional_base64")]
     pub about_emoji: Option<Vec<u8>>,
+    #[serde(default, with = "serde_optional_base64")]
+    pub payment_address: Option<Vec<u8>>,
+    #[serde(default, with = "serde_optional_base64")]
+    pub phone_number_sharing: Option<Vec<u8>>,
 
-    // TODO: not sure whether this is via optional_base64
-    // #[serde(default, with = "serde_optional_base64")]
-    // pub payment_address: Option<Vec<u8>>,
     pub avatar: Option<String>,
     pub unidentified_access: Option<String>,
 
@@ -72,21 +74,27 @@ pub struct SignalServiceProfile {
     pub badges: Vec<Badge>,
 }
 
+/// The server replaces the whole profile with this. Only the badges stay if
+/// they're left out, as they are here.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SignalServiceProfileWrite<'s> {
+pub(crate) struct SignalServiceProfileWrite {
     /// Hex-encoded
-    version: &'s str,
+    pub version: String,
     #[serde(with = "serde_base64")]
-    name: &'s [u8],
+    pub name: Vec<u8>,
     #[serde(with = "serde_base64")]
-    about: &'s [u8],
+    pub about: Vec<u8>,
     #[serde(with = "serde_base64")]
-    about_emoji: &'s [u8],
-    avatar: bool,
-    same_avatar: bool,
+    pub about_emoji: Vec<u8>,
+    #[serde(with = "serde_optional_base64")]
+    pub payment_address: Option<Vec<u8>>,
+    #[serde(with = "serde_optional_base64")]
+    pub phone_number_sharing: Option<Vec<u8>>,
+    pub avatar: bool,
+    pub same_avatar: bool,
     #[serde(with = "serde_base64")]
-    commitment: &'s [u8],
+    pub commitment: Vec<u8>,
 }
 
 impl SignalWebSocket<websocket::Identified> {
@@ -177,72 +185,20 @@ impl SignalWebSocket<websocket::Identified> {
         )
     }
 
-    /// Writes a profile and returns the avatar URL, if one was provided.
-    ///
-    /// The name, about and emoji fields are encrypted with an [`ProfileCipher`][struct@crate::profile_cipher::ProfileCipher].
-    /// See [`AccountManager`][struct@crate::AccountManager] for a convenience method.
+    /// Returns how to upload the avatar, if there's a new one.
     ///
     /// Java equivalent: `writeProfile`
-    pub async fn write_profile<'s, C, S>(
+    pub(crate) async fn write_profile(
         &mut self,
-        version: &ProfileKeyVersion,
-        name: &[u8],
-        about: &[u8],
-        emoji: &[u8],
-        commitment: &ProfileKeyCommitment,
-        avatar: AvatarWrite<&mut C>,
-    ) -> Result<Option<String>, ServiceError>
-    where
-        C: std::io::Read + Send + 's,
-        S: AsRef<str>,
-    {
-        // Bincode is transparent and will return a hex-encoded string.
-        let version = bincode::serialize(version)?;
-        let version = std::str::from_utf8(&version)
-            .expect("profile_key_version is hex encoded string");
-        let commitment = bincode::serialize(commitment)?;
-
-        let command = SignalServiceProfileWrite {
-            version,
-            name,
-            about,
-            about_emoji: emoji,
-            avatar: !matches!(avatar, AvatarWrite::NoAvatar),
-            same_avatar: matches!(avatar, AvatarWrite::RetainAvatar),
-            commitment: &commitment,
-        };
-
-        // XXX this should  be a struct; cfr ProfileAvatarUploadAttributes
-        let upload_url: Result<String, _> = self
+        profile: &SignalServiceProfileWrite,
+    ) -> Result<Option<AttachmentV2UploadAttributes>, ServiceError> {
+        let response = self
             .http_request(Method::PUT, "/v1/profile")?
-            .send_json(&command)
+            .send_json(profile)
             .await?
             .service_error_for_status()
-            .await?
-            .json()
-            .await;
-
-        match (upload_url, avatar) {
-            (_url, AvatarWrite::NewAvatar(_avatar)) => {
-                // FIXME
-                unreachable!("Uploading avatar unimplemented");
-            },
-            // FIXME cleanup when #54883 is stable and MSRV:
-            // or-patterns syntax is experimental
-            // see issue #54883 <https://github.com/rust-lang/rust/issues/54883> for more information
-            (Err(_), AvatarWrite::RetainAvatar)
-            | (Err(_), AvatarWrite::NoAvatar) => {
-                // OWS sends an empty string when there's no attachment
-                Ok(None)
-            },
-            (Ok(_resp), AvatarWrite::RetainAvatar)
-            | (Ok(_resp), AvatarWrite::NoAvatar) => {
-                tracing::warn!(
-                    "No avatar supplied but got avatar upload URL. Ignoring"
-                );
-                Ok(None)
-            },
-        }
+            .await?;
+        optional_json_or_unhandled(response).await
     }
 }
 
