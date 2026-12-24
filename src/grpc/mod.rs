@@ -148,6 +148,7 @@ impl From<Status> for ServiceError {
             Code::Unauthenticated | Code::PermissionDenied => {
                 ServiceError::Unauthorized
             },
+            Code::InvalidArgument => ServiceError::ServerRejected,
             Code::NotFound => ServiceError::NotFoundError,
             Code::ResourceExhausted => ServiceError::RateLimitExceeded {
                 retry_after: retry_after(&status),
