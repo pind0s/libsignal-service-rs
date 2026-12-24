@@ -1,7 +1,6 @@
 use bytes::{Buf, Bytes};
 
 use crate::{
-    attachment_cipher::decrypt_in_place,
     configuration::ServiceCredentials,
     messagepipe::MessagePipe,
     models::{Contact, ParseContactError},
@@ -52,16 +51,8 @@ impl MessageReceiver {
         if let Some(blob) = &contacts.blob {
             // No attachment can be larger.
             let limit = u32::MAX.into();
-            let mut ciphertext =
-                self.service.get_attachment(blob, limit).await?;
-
-            let key: [u8; 64] =
-                blob.key().try_into().map_err(|_| ServiceError::MacError)?;
-
-            decrypt_in_place(key, &mut ciphertext)
-                .map_err(|_| ServiceError::MacError)?;
-
-            Ok(DeviceContactsIterator::new(Bytes::from(ciphertext)))
+            let list = self.service.get_attachment(blob, limit).await?;
+            Ok(DeviceContactsIterator::new(Bytes::from(list)))
         } else {
             Ok(DeviceContactsIterator::default())
         }

@@ -6,19 +6,25 @@ use std::{
 
 use bytes::Bytes;
 use futures::stream;
+use prost::Message;
 use reqwest::{
     header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
     multipart::Part,
     Body, Method, RequestBuilder, Response, StatusCode,
 };
 use serde::Deserialize;
-use tokio::sync::watch;
+use sha2::{Digest, Sha256};
+use tokio::{sync::watch, task::spawn_blocking};
 use tracing::trace;
 use url::Url;
 
 use crate::{
-    configuration::Endpoint, prelude::AttachmentIdentifier,
-    proto::AttachmentPointer, push_service::HttpAuthOverride,
+    attachment_cipher::decrypt_in_place,
+    configuration::Endpoint,
+    prelude::AttachmentIdentifier,
+    proto::{AttachmentPointer, Pack},
+    push_service::HttpAuthOverride,
+    sticker_cipher::derive_key,
 };
 
 use super::{PushService, ServiceError};
@@ -121,8 +127,9 @@ impl PushService {
         }
     }
 
-    /// Download an attachment, still encrypted. Fails with
-    /// [`ServiceError::AttachmentTooLarge`] if it's larger than `limit`.
+    /// Download an attachment and decrypt it. Fails with
+    /// [`ServiceError::AttachmentTooLarge`] if it's larger than `limit`, and
+    /// with [`ServiceError::MacError`] if it isn't what its sender uploaded.
     pub async fn get_attachment(
         &self,
         ptr: &AttachmentPointer,
@@ -147,29 +154,49 @@ impl PushService {
         };
         // Padding adds a twentieth at most, and encryption a bit more.
         let limit = limit + limit / 20 + 1024;
-        self.download(Endpoint::cdn(ptr.cdn_number(), path), limit)
+        let endpoint = Endpoint::cdn(ptr.cdn_number(), path);
+        let file = self.download(endpoint, limit).await?;
+
+        let ptr = ptr.clone();
+        // A big file would hold up everything else on this thread.
+        spawn_blocking(move || open_attachment(&ptr, file))
             .await
+            .expect("opening it doesn't panic")
     }
 
-    /// Still encrypted, see [`crate::sticker_cipher`].
-    pub async fn get_sticker_pack_manifest(
+    pub async fn get_sticker_pack(
         &self,
-        pack_id: &str,
-    ) -> Result<Vec<u8>, ServiceError> {
-        let path = format!("/stickers/{pack_id}/manifest.proto");
-        self.download(Endpoint::cdn(0, path), MAX_STICKER_SIZE)
-            .await
+        pack_id: &[u8],
+        pack_key: &[u8],
+    ) -> Result<Pack, ServiceError> {
+        let manifest = self
+            .get_from_sticker_pack(pack_id, pack_key, "manifest.proto")
+            .await?;
+        Ok(Pack::decode(manifest.as_slice())?)
     }
 
-    /// Still encrypted, see [`crate::sticker_cipher`].
     pub async fn get_sticker(
         &self,
-        pack_id: &str,
+        pack_id: &[u8],
+        pack_key: &[u8],
         sticker_id: u32,
     ) -> Result<Vec<u8>, ServiceError> {
-        let path = format!("/stickers/{pack_id}/full/{sticker_id}");
-        self.download(Endpoint::cdn(0, path), MAX_STICKER_SIZE)
-            .await
+        let name = format!("full/{sticker_id}");
+        self.get_from_sticker_pack(pack_id, pack_key, &name).await
+    }
+
+    async fn get_from_sticker_pack(
+        &self,
+        pack_id: &[u8],
+        pack_key: &[u8],
+        name: &str,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let path = format!("/stickers/{}/{name}", hex::encode(pack_id));
+        let mut file = self
+            .download(Endpoint::cdn(0, path), MAX_STICKER_SIZE)
+            .await?;
+        decrypt_in_place(derive_key(pack_key)?, &mut file)?;
+        Ok(file)
     }
 
     /// The avatar of a profile or a group, still encrypted.
@@ -532,6 +559,20 @@ impl PushService {
     }
 }
 
+fn open_attachment(
+    ptr: &AttachmentPointer,
+    mut file: Vec<u8>,
+) -> Result<Vec<u8>, ServiceError> {
+    if Sha256::digest(&file)[..] != *ptr.digest() {
+        return Err(ServiceError::MacError);
+    }
+    let key = ptr.key().try_into().map_err(|_| ServiceError::MacError)?;
+    decrypt_in_place(key, &mut file)?;
+    // What comes after it is padding.
+    file.truncate(ptr.size() as usize);
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::{
@@ -540,7 +581,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::configuration::SignalServers;
+    use crate::{
+        attachment_cipher::encrypt_in_place, configuration::SignalServers,
+    };
 
     const STEP: usize = 4 * 1024 * 1024;
     const LENGTH: usize = 8 * STEP;
@@ -605,6 +648,28 @@ mod tests {
                 status: StatusCode::NOT_FOUND,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn an_attachment_opens_only_if_it_is_what_its_sender_uploaded() {
+        let mut file = b"photo and padding".to_vec();
+        encrypt_in_place([1; 16], [2; 64], &mut file);
+        let ptr = AttachmentPointer {
+            key: Some(vec![2; 64]),
+            digest: Some(Sha256::digest(&file).to_vec()),
+            size: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(open_attachment(&ptr, file.clone()).unwrap(), b"photo");
+
+        let of_another = AttachmentPointer {
+            digest: Some(vec![3; 32]),
+            ..ptr
+        };
+        assert!(matches!(
+            open_attachment(&of_another, file),
+            Err(ServiceError::MacError)
         ));
     }
 

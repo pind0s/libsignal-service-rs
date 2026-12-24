@@ -8,6 +8,7 @@ use serde::Deserialize;
 use zkgroup::{ZkGroupDeserializationFailure, ZkGroupVerificationFailure};
 
 use crate::{
+    attachment_cipher::AttachmentCipherError,
     cipher::DecryptionFailure,
     groups_v2::GroupDecodingError,
     websocket::registration::{
@@ -210,6 +211,12 @@ impl From<signal_crypto::HpkeError> for ServiceError {
 impl From<FingerprintError> for ServiceError {
     fn from(value: FingerprintError) -> Self {
         ServiceError::Fingerprint(value)
+    }
+}
+
+impl From<AttachmentCipherError> for ServiceError {
+    fn from(_: AttachmentCipherError) -> Self {
+        Self::MacError
     }
 }
 
