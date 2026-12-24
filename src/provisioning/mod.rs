@@ -9,8 +9,7 @@ use libsignal_account_keys::{AccountEntropyPool, InvalidAccountEntropyPool};
 pub use cipher::ProvisioningCipher;
 
 use base64::Engine;
-use futures::StreamExt;
-use futures::{channel::mpsc::Sender, pin_mut, SinkExt};
+use futures::{pin_mut, StreamExt};
 use libsignal_core::curve::CurveError;
 use libsignal_core::E164;
 use libsignal_protocol::{
@@ -139,13 +138,6 @@ pub struct ConfirmCodeResponse {
     pub storage_capable: bool,
 }
 
-#[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
-pub enum SecondaryDeviceProvisioning {
-    Url(Url),
-    NewDeviceRegistration(NewDeviceRegistration),
-}
-
 #[derive(derive_more::Debug)]
 pub struct NewDeviceRegistration {
     pub phone_number: libsignal_core::E164,
@@ -173,6 +165,10 @@ pub struct NewDeviceRegistration {
     pub read_receipts: Option<bool>,
 }
 
+/// Links this device to the account of whoever scans a QR code of the URL that
+/// `show_url` is given.
+///
+/// Fails with [`ProvisioningError::MissingMessage`] if nobody does in time.
 pub async fn link_device<
     R: rand::Rng + rand::CryptoRng,
     Aci: PreKeysStore,
@@ -184,8 +180,8 @@ pub async fn link_device<
     mut push_service: PushService,
     password: &str,
     device_name: &str,
-    mut tx: Sender<SecondaryDeviceProvisioning>,
-) -> Result<(), ProvisioningError> {
+    show_url: impl FnOnce(Url),
+) -> Result<NewDeviceRegistration, ProvisioningError> {
     // open a websocket without authentication, to receive a tsurl://
     let ws = push_service
         .ws(
@@ -208,9 +204,7 @@ pub async fn link_device<
         .await
         .ok_or(ProvisioningError::MissingUrl)??
     {
-        tx.send(SecondaryDeviceProvisioning::Url(url))
-            .await
-            .expect("failed to send provisioning Url in channel");
+        show_url(url);
     } else {
         return Err(ProvisioningError::InvalidStep);
     }
@@ -385,28 +379,22 @@ pub async fn link_device<
             )
             .await?;
 
-        tx.send(SecondaryDeviceProvisioning::NewDeviceRegistration(
-            NewDeviceRegistration {
-                phone_number,
-                service_ids: ServiceIds { aci, pni },
-                device_id,
-                registration_id,
-                pni_registration_id,
-                aci_private_key,
-                aci_public_key,
-                pni_private_key,
-                pni_public_key,
-                profile_key,
-                account_entropy_pool,
-                ephemeral_backup_key,
-                read_receipts,
-            },
-        ))
-        .await
-        .expect("failed to send provisioning message in rx channel");
+        Ok(NewDeviceRegistration {
+            phone_number,
+            service_ids: ServiceIds { aci, pni },
+            device_id,
+            registration_id,
+            pni_registration_id,
+            aci_private_key,
+            aci_public_key,
+            pni_private_key,
+            pni_public_key,
+            profile_key,
+            account_entropy_pool,
+            ephemeral_backup_key,
+            read_receipts,
+        })
     } else {
-        return Err(ProvisioningError::InvalidStep);
+        Err(ProvisioningError::InvalidStep)
     }
-
-    Ok(())
 }
