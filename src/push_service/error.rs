@@ -228,6 +228,32 @@ impl From<reqwest::Error> for ServiceError {
 
 impl From<reqwest_websocket::Error> for ServiceError {
     fn from(error: reqwest_websocket::Error) -> Self {
-        Self::WsError(Box::new(error))
+        use reqwest_websocket::{Error, HandshakeError};
+        match error {
+            Error::Handshake(HandshakeError::UnexpectedStatusCode(
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
+            )) => Self::Unauthorized,
+            error => Self::WsError(Box::new(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest_websocket::HandshakeError;
+
+    use super::*;
+
+    #[test]
+    fn a_refused_login_is_told_apart_from_a_busy_server() {
+        let answer = |status| {
+            let error = HandshakeError::UnexpectedStatusCode(status);
+            ServiceError::from(reqwest_websocket::Error::Handshake(error))
+        };
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            assert!(matches!(answer(status), ServiceError::Unauthorized));
+        }
+        let busy = answer(StatusCode::SERVICE_UNAVAILABLE);
+        assert!(matches!(busy, ServiceError::WsError(_)));
     }
 }
