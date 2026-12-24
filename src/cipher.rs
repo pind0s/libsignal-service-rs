@@ -8,12 +8,11 @@ use libsignal_protocol::{
     message_encrypt, process_prekey_bundle,
     process_sender_key_distribution_message, sealed_sender_decrypt_to_usmc,
     sealed_sender_encrypt_from_usmc, CiphertextMessage, CiphertextMessageType,
-    ContentHint, DecryptionErrorMessage, DeviceId, PlaintextContent, Pni,
-    PreKeyBundle, PreKeySignalMessage, ProtocolAddress, ProtocolStore,
-    PublicKey, SenderCertificate, SenderKeyDistributionMessage, SenderKeyStore,
-    ServiceId, SessionNotFound, SessionStore, SessionUsabilityRequirements,
-    SignalMessage, SignalProtocolError, Timestamp,
-    UnidentifiedSenderMessageContent,
+    DecryptionErrorMessage, DeviceId, PlaintextContent, Pni, PreKeyBundle,
+    PreKeySignalMessage, ProtocolAddress, ProtocolStore, PublicKey,
+    SenderCertificate, SenderKeyDistributionMessage, SenderKeyStore, ServiceId,
+    SessionNotFound, SessionStore, SessionUsabilityRequirements, SignalMessage,
+    SignalProtocolError, Timestamp, UnidentifiedSenderMessageContent,
 };
 use prost::Message;
 use rand::{rng, CryptoRng, Rng};
@@ -384,14 +383,6 @@ where
                     },
                 },
                 ciphertext,
-                // Unsealed envelopes have no hint, but what our own devices
-                // send can always be sent again.
-                content_hint: if sender == local_service {
-                    ContentHint::Resendable
-                } else {
-                    ContentHint::Default
-                },
-                group_id: None,
             }
         };
         if received.sender == local_service
@@ -650,8 +641,6 @@ struct ReceivedMessage<'a> {
     sender_device: DeviceId,
     message_type: CiphertextMessageType,
     ciphertext: &'a [u8],
-    content_hint: ContentHint,
-    group_id: Option<&'a [u8]>,
 }
 
 impl<'a> ReceivedMessage<'a> {
@@ -671,8 +660,6 @@ impl<'a> ReceivedMessage<'a> {
             sender_device: certificate.sender_device_id()?,
             message_type: usmc.msg_type()?,
             ciphertext: usmc.contents()?,
-            content_hint: usmc.content_hint()?,
-            group_id: usmc.group_id()?,
         })
     }
 
@@ -705,8 +692,6 @@ impl<'a> ReceivedMessage<'a> {
             sender: self.sender,
             sender_device: self.sender_device,
             timestamp,
-            content_hint: self.content_hint,
-            group_id: self.group_id.map(<[u8]>::to_vec),
             retry_request: crate::proto::Content {
                 content: Some(
                     crate::proto::content::Content::DecryptionErrorMessage(
@@ -730,10 +715,6 @@ pub struct DecryptionFailure {
     pub sender_device: DeviceId,
     /// When the message was sent, in milliseconds.
     pub timestamp: u64,
-    /// Whether the sender can send it again.
-    pub content_hint: ContentHint,
-    /// The group it was sent to, if the sender said so.
-    pub group_id: Option<Vec<u8>>,
     /// Asks the sender to send it again, through
     /// [`MessageSender::send_content`](crate::sender::MessageSender::send_content).
     pub retry_request: crate::proto::Content,
@@ -792,7 +773,7 @@ mod tests {
     use std::assert_matches;
 
     use libsignal_protocol::{
-        create_sender_key_distribution_message, IdentityKeyPair,
+        create_sender_key_distribution_message, ContentHint, IdentityKeyPair,
         IdentityKeyStore,
     };
     use uuid::Uuid;
@@ -953,9 +934,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lost_group_message_names_its_group() {
-        let (mut alice, mut bob) = Person::two_with_a_session().await;
-        bob.lose_session(&alice).await;
+    async fn a_sealed_message_names_its_group_and_can_be_asked_for_again() {
+        let (mut alice, bob) = Person::two_with_a_session().await;
         let message = DataMessage {
             group_v2: Some(GroupContextV2 {
                 master_key: Some(vec![1; 32]),
@@ -965,17 +945,15 @@ mod tests {
         };
         let content = ContentBody::from(message).into_proto();
         let message = OutgoingMessage::new(&content, 1234, false).unwrap();
-        let lost = alice.send(&bob, &message, true).await;
+        let sealed = alice.send(&bob, &message, true).await;
 
-        let Err(ServiceError::DecryptionFailed(failure)) = bob.read(lost).await
-        else {
-            panic!("opened without a session");
-        };
+        let opened = bob.cipher.unseal(sealed.content(), 1234).await.unwrap();
 
         let master_key = GroupMasterKey::new([1; 32]);
         let group = GroupSecretParams::derive_from_master_key(master_key);
-        assert_eq!(failure.group_id, Some(group.get_group_identifier().into()));
-        assert_eq!(failure.content_hint, ContentHint::Resendable);
+        let group_id = group.get_group_identifier();
+        assert_eq!(opened.group_id().unwrap(), Some(&group_id[..]));
+        assert_eq!(opened.content_hint().unwrap(), ContentHint::Resendable);
     }
 
     #[tokio::test]
