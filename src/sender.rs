@@ -18,9 +18,7 @@ use crate::{
     cipher::ServiceCipher,
     content::ContentBody,
     proto::{
-        attachment_pointer::{
-            AttachmentIdentifier, Flags as AttachmentPointerFlags,
-        },
+        attachment_pointer::AttachmentIdentifier,
         sync_message::{
             self, message_request_response, MessageRequestResponse,
         },
@@ -119,23 +117,6 @@ pub struct SentMessage {
     pub used_identity_key: IdentityKey,
     pub unidentified: bool,
     pub needs_sync: bool,
-}
-
-/// Attachment specification to be used for uploading.
-///
-/// Loose equivalent of Java's `SignalServiceAttachmentStream`.
-#[derive(Debug, Default)]
-pub struct AttachmentSpec {
-    pub content_type: String,
-    pub length: usize,
-    pub file_name: Option<String>,
-    pub preview: Option<Vec<u8>>,
-    pub voice_note: Option<bool>,
-    pub borderless: Option<bool>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub caption: Option<String>,
-    pub blur_hash: Option<String>,
 }
 
 #[derive(Clone)]
@@ -242,13 +223,14 @@ where
         }
     }
 
-    /// Encrypts and uploads an attachment
+    /// Encrypts and uploads an attachment, and returns `described` with where
+    /// it is and how to open it
     ///
     /// Contents are accepted as an owned, plain text Vec, because encryption happens in-place.
     #[tracing::instrument(skip(self, contents, csprng), fields(size = contents.len()))]
     pub async fn upload_attachment<R: Rng + CryptoRng>(
         &mut self,
-        spec: AttachmentSpec,
+        described: AttachmentPointer,
         mut contents: Vec<u8>,
         csprng: &mut R,
     ) -> Result<AttachmentPointer, AttachmentUploadError> {
@@ -312,27 +294,9 @@ where
             .await?;
 
         Ok(AttachmentPointer {
-            content_type: Some(spec.content_type),
             key: Some(key.to_vec()),
             size: Some(len as u32),
-            // thumbnail: Option<Vec<u8>>,
             digest: Some(attachment_digest.digest),
-            file_name: spec.file_name,
-            flags: Some(
-                if spec.voice_note == Some(true) {
-                    AttachmentPointerFlags::VoiceMessage as u32
-                } else {
-                    0
-                } | if spec.borderless == Some(true) {
-                    AttachmentPointerFlags::Borderless as u32
-                } else {
-                    0
-                },
-            ),
-            width: spec.width,
-            height: spec.height,
-            caption: spec.caption,
-            blur_hash: spec.blur_hash,
             upload_timestamp: Some(
                 SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
@@ -343,7 +307,7 @@ where
             attachment_identifier: Some(AttachmentIdentifier::CdnKey(
                 attachment_upload_form.key,
             )),
-            ..Default::default()
+            ..described
         })
     }
 
@@ -366,19 +330,11 @@ where
             // XXX add avatar here
         }
 
-        let spec = AttachmentSpec {
-            content_type: "application/octet-stream".into(),
-            length: out.len(),
-            file_name: None,
-            preview: None,
-            voice_note: None,
-            borderless: None,
-            width: None,
-            height: None,
-            caption: None,
-            blur_hash: None,
+        let described = AttachmentPointer {
+            content_type: Some("application/octet-stream".into()),
+            ..Default::default()
         };
-        self.upload_attachment(spec, out, &mut rng()).await
+        self.upload_attachment(described, out, &mut rng()).await
     }
 
     /// Return whether we have to prepare sync messages for other devices
