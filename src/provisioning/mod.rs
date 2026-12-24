@@ -101,8 +101,6 @@ pub enum ProvisioningError {
     InvalidProfileKey(TryFromSliceError),
     #[error("invalid account entropy pool: {0}")]
     InvalidAccountEntropyPool(#[from] InvalidAccountEntropyPool),
-    #[error("invalid ephemeral backup key length: expected 32 bytes, got {0}")]
-    InvalidEphemeralBackupKey(usize),
 }
 
 impl ProvisioningError {
@@ -159,16 +157,19 @@ pub struct NewDeviceRegistration {
     /// it should be preferred over the deprecated `master_key` field.
     #[debug(ignore)]
     pub account_entropy_pool: Option<AccountEntropyPool>,
-    /// One-time key for an initial linked-device message-history transfer.
+    /// The key of the archive that the phone is about to make for this device,
+    /// see [`PushService::wait_for_transfer_archive`]. `None` if it won't.
     #[debug(ignore)]
     pub ephemeral_backup_key: Option<[u8; 32]>,
     pub read_receipts: Option<bool>,
 }
 
 /// Links this device to the account of whoever scans a QR code of the URL that
-/// `show_url` is given.
+/// `show_url` is given. With `transfer_history`, the phone offers to send its
+/// message history.
 ///
 /// Fails with [`ProvisioningError::MissingMessage`] if nobody does in time.
+#[expect(clippy::too_many_arguments)]
 pub async fn link_device<
     R: rand::Rng + rand::CryptoRng,
     Aci: PreKeysStore,
@@ -180,6 +181,7 @@ pub async fn link_device<
     mut push_service: PushService,
     password: &str,
     device_name: &str,
+    transfer_history: bool,
     show_url: impl FnOnce(Url),
 ) -> Result<NewDeviceRegistration, ProvisioningError> {
     // open a websocket without authentication, to receive a tsurl://
@@ -199,11 +201,14 @@ pub async fn link_device<
     let provision_stream = provisioning_pipe.stream();
     pin_mut!(provision_stream);
 
-    if let ProvisioningStep::Url(url) = provision_stream
+    if let ProvisioningStep::Url(mut url) = provision_stream
         .next()
         .await
         .ok_or(ProvisioningError::MissingUrl)??
     {
+        if transfer_history {
+            url.query_pairs_mut().append_pair("capabilities", "backup5");
+        }
         show_url(url);
     } else {
         return Err(ProvisioningError::InvalidStep);
@@ -256,14 +261,10 @@ pub async fn link_device<
             .account_entropy_pool
             .map(|s| s.parse())
             .transpose()?;
+        // Linking works without it, so a malformed one counts as none.
         let ephemeral_backup_key = message
             .ephemeral_backup_key
-            .map(|key| {
-                key.try_into().map_err(|key: Vec<u8>| {
-                    ProvisioningError::InvalidEphemeralBackupKey(key.len())
-                })
-            })
-            .transpose()?;
+            .and_then(|key| key.try_into().ok());
 
         let read_receipts = message.read_receipts;
 

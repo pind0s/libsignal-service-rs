@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     io::{self, Read, SeekFrom},
+    path::Path,
     time::Duration,
 };
 
@@ -14,7 +15,12 @@ use reqwest::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::{sync::watch, task::spawn_blocking};
+use tokio::{
+    fs::OpenOptions,
+    io::{AsyncSeekExt, AsyncWriteExt},
+    sync::watch,
+    task::spawn_blocking,
+};
 use tracing::trace;
 use url::Url;
 
@@ -27,7 +33,9 @@ use crate::{
     sticker_cipher::derive_key,
 };
 
-use super::{PushService, ServiceError};
+use super::{
+    linking::ArchiveLocation, PushService, ServiceError, SignalServiceResponse,
+};
 
 const UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
 /// Signal's apps make stickers of 300 KiB at most.
@@ -130,9 +138,13 @@ impl PushService {
     /// Download an attachment and decrypt it. Fails with
     /// [`ServiceError::AttachmentTooLarge`] if it's larger than `limit`, and
     /// with [`ServiceError::MacError`] if it isn't what its sender uploaded.
+    ///
+    /// Checks `plaintext_hash`, the SHA-256 of the decrypted file, instead of
+    /// the digest in `ptr` if there is one.
     pub async fn get_attachment(
         &self,
         ptr: &AttachmentPointer,
+        plaintext_hash: Option<&[u8]>,
         limit: u64,
     ) -> Result<Vec<u8>, ServiceError> {
         // Its sender says so, which spares the download.
@@ -157,10 +169,85 @@ impl PushService {
         let file = self.download(endpoint, limit).await?;
 
         let ptr = ptr.clone();
+        let hash = plaintext_hash.map(<[u8]>::to_vec);
         // A big file would hold up everything else on this thread.
-        spawn_blocking(move || open_attachment(&ptr, file))
+        spawn_blocking(move || open_attachment(&ptr, hash.as_deref(), file))
             .await
             .expect("opening it doesn't panic")
+    }
+
+    /// Downloads our phone's archive to the file at `path`, still encrypted.
+    /// After an error or a restart, call it again with the same file to go on
+    /// from what it has. `progress` gets the bytes so far and in total.
+    ///
+    /// Give each archive a path of its own, such as one named after its key.
+    /// What is left of another one would be continued.
+    ///
+    /// Fails with [`ServiceError::NotFoundError`] if the archive is gone, and
+    /// with [`ServiceError::AttachmentTooLarge`] if it's larger than `limit`.
+    #[tracing::instrument(skip_all)]
+    pub async fn download_transfer_archive(
+        &self,
+        archive: &ArchiveLocation,
+        path: &Path,
+        limit: u64,
+        progress: impl FnMut(u64, u64),
+    ) -> Result<(), ServiceError> {
+        let endpoint =
+            Endpoint::cdn(archive.cdn, format!("attachments/{}", archive.key));
+        self.download_to_file(endpoint, path, limit, progress).await
+    }
+
+    async fn download_to_file(
+        &self,
+        endpoint: Endpoint<'_>,
+        path: &Path,
+        limit: u64,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<(), ServiceError> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .await?;
+        // The last byte again, as a range past a complete file is refused.
+        let mut have = file.metadata().await?.len().saturating_sub(1);
+        let mut request = self.request(
+            Method::GET,
+            endpoint,
+            HttpAuthOverride::Unidentified,
+        )?;
+        if have > 0 {
+            request = request.header(RANGE, format!("bytes={have}-"));
+        }
+        let mut response =
+            request.send().await?.service_error_for_status().await?;
+
+        let total = if response.status() == StatusCode::PARTIAL_CONTENT {
+            response.header("content-range").and_then(|range| {
+                let (_range, size) = range.rsplit_once('/')?;
+                size.parse().ok()
+            })
+        } else {
+            have = 0;
+            response.content_length()
+        };
+        let total = total.ok_or(ServiceError::InvalidFrame {
+            reason: "the CDN's answer has no valid size",
+        })?;
+        (total <= limit).ok_or(ServiceError::AttachmentTooLarge)?;
+
+        file.seek(SeekFrom::Start(have)).await?;
+        progress(have, total);
+        while let Some(chunk) = response.chunk().await? {
+            have += chunk.len() as u64;
+            file.write_all(&chunk).await?;
+            // `write_all` doesn't wait for the file to have it.
+            file.flush().await?;
+            progress(have, total);
+        }
+        Ok(())
     }
 
     pub async fn get_sticker_pack(
@@ -559,14 +646,22 @@ impl PushService {
 
 fn open_attachment(
     ptr: &AttachmentPointer,
+    plaintext_hash: Option<&[u8]>,
     mut file: Vec<u8>,
 ) -> Result<Vec<u8>, ServiceError> {
-    (Sha256::digest(&file)[..] == *ptr.digest())
-        .ok_or(ServiceError::MacError)?;
+    let check = |file: &[u8], hash: &[u8]| {
+        (Sha256::digest(file)[..] == *hash).ok_or(ServiceError::MacError)
+    };
+    if plaintext_hash.is_none() {
+        check(&file, ptr.digest())?;
+    }
     let key = ptr.key().as_array().ok_or(ServiceError::MacError)?;
     decrypt_in_place(*key, &mut file)?;
     // What comes after it is padding.
     file.truncate(ptr.size() as usize);
+    if let Some(hash) = plaintext_hash {
+        check(&file, hash)?;
+    }
     Ok(file)
 }
 
@@ -650,6 +745,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_archive_goes_on_where_its_download_broke_off() {
+        let service = PushService::new(SignalServers::Staging, None, "test");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive");
+        let download = async |answer: &str, limit| {
+            let listener = listen();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let endpoint = Endpoint::Absolute(url.parse().unwrap());
+            let serve = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let length = socket.read(&mut request).await.unwrap();
+                socket.write_all(answer.as_bytes()).await.unwrap();
+                String::from_utf8_lossy(&request[..length]).into_owned()
+            };
+            let mut seen = (0, 0);
+            let progress = |have, total| seen = (have, total);
+            let download =
+                service.download_to_file(endpoint, &path, limit, progress);
+            let (result, request) = tokio::join!(download, serve);
+            (result, request, seen)
+        };
+
+        let cut_off = "HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\npart";
+        let (result, request, seen) = download(cut_off, 8).await;
+        assert_matches!(result, Err(ServiceError::Http(_)));
+        assert!(!request.contains("range:"));
+        assert_eq!(seen, (4, 8));
+
+        let rest = "HTTP/1.1 206 Partial Content\r\n\
+            content-range: bytes 3-7/8\r\ncontent-length: 5\r\n\r\nt two";
+        let (result, ..) = download(rest, 7).await;
+        assert_matches!(result, Err(ServiceError::AttachmentTooLarge));
+
+        let (result, request, seen) = download(rest, 8).await;
+        result.unwrap();
+        assert!(request.contains("range: bytes=3-\r\n"));
+        assert_eq!(seen, (8, 8));
+        assert_eq!(std::fs::read(&path).unwrap(), b"part two");
+
+        let gone = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+        let (result, ..) = download(gone, 8).await;
+        assert_matches!(result, Err(ServiceError::NotFoundError));
+    }
+
     #[test]
     fn an_attachment_opens_only_if_it_is_what_its_sender_uploaded() {
         let mut file = b"photo and padding".to_vec();
@@ -660,16 +801,30 @@ mod tests {
             size: Some(5),
             ..Default::default()
         };
-        assert_eq!(open_attachment(&ptr, file.clone()).unwrap(), b"photo");
+        let open = |ptr: &AttachmentPointer, hash| {
+            open_attachment(ptr, hash, file.clone())
+        };
+        assert_eq!(open(&ptr, None).unwrap(), b"photo");
 
         let of_another = AttachmentPointer {
             digest: Some(vec![3; 32]),
+            ..ptr.clone()
+        };
+        assert_matches!(open(&of_another, None), Err(ServiceError::MacError));
+
+        let without_digest = AttachmentPointer {
+            digest: None,
             ..ptr
         };
-        assert_matches!(
-            open_attachment(&of_another, file),
-            Err(ServiceError::MacError)
-        );
+        let hash = Sha256::digest(b"photo");
+        let opened = open(&without_digest, Some(&hash[..])).unwrap();
+        assert_eq!(opened, b"photo");
+        for wrong in [Some(&[3; 32][..]), None] {
+            assert_matches!(
+                open(&without_digest, wrong),
+                Err(ServiceError::MacError)
+            );
+        }
     }
 
     #[tokio::test]

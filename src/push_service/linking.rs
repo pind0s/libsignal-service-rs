@@ -9,7 +9,8 @@ use crate::{
 };
 
 use super::response::{
-    device_limit_reached, error_mapper, SignalServiceResponse,
+    device_limit_reached, error_mapper, optional_json_or_unhandled,
+    SignalServiceResponse,
 };
 use super::{HttpAuth, HttpAuthOverride, PushService, ServiceError};
 
@@ -66,6 +67,33 @@ pub struct LinkRequest {
     pub device_activation_request: DeviceActivationRequest,
 }
 
+/// How long the server holds a request for the archive, in seconds. Less than
+/// `STALL_TIMEOUT`, but the server allows only two requests a minute.
+const ARCHIVE_WAIT: u32 = 50;
+
+/// Where our phone put the archive of the message history for this device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveLocation {
+    pub cdn: u32,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum TransferArchive {
+    Ready(ArchiveLocation),
+    Failed { error: ArchiveError },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ArchiveError {
+    /// The phone wants this device to be linked anew.
+    RelinkRequested,
+    /// There will be no archive, but this device stays linked.
+    ContinueWithoutUpload,
+}
+
 // Signal-Server: controllers/DeviceController.java:231
 // (PUT /v1/devices/link)
 error_mapper! {
@@ -79,6 +107,27 @@ error_mapper! {
 }
 
 impl PushService {
+    /// Waits for the archive for most of a minute. `None` if the phone isn't
+    /// done by then, so ask again. It only makes one if it sent an
+    /// `ephemeral_backup_key` when it linked this device.
+    pub async fn wait_for_transfer_archive(
+        &self,
+    ) -> Result<Option<TransferArchive>, ServiceError> {
+        let response = self
+            .request(
+                Method::GET,
+                Endpoint::service(format!(
+                    "/v1/devices/transfer_archive?timeout={ARCHIVE_WAIT}"
+                )),
+                HttpAuthOverride::NoOverride,
+            )?
+            .send()
+            .await?
+            .service_error_for_status()
+            .await?;
+        optional_json_or_unhandled(response).await
+    }
+
     pub async fn link_device(
         &mut self,
         link_request: &LinkRequest,
@@ -97,5 +146,35 @@ impl PushService {
         .json()
         .await
         .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_phone_says_where_the_archive_is_or_why_there_is_none() {
+        let answer =
+            |json| serde_json::from_str::<TransferArchive>(json).unwrap();
+        assert_eq!(
+            answer(r#"{"cdn":3,"key":"abc"}"#),
+            TransferArchive::Ready(ArchiveLocation {
+                cdn: 3,
+                key: "abc".into(),
+            })
+        );
+        assert_eq!(
+            answer(r#"{"error":"RELINK_REQUESTED"}"#),
+            TransferArchive::Failed {
+                error: ArchiveError::RelinkRequested,
+            }
+        );
+        assert_eq!(
+            answer(r#"{"error":"CONTINUE_WITHOUT_UPLOAD"}"#),
+            TransferArchive::Failed {
+                error: ArchiveError::ContinueWithoutUpload,
+            }
+        );
     }
 }

@@ -51,7 +51,7 @@ impl MessageReceiver {
         if let Some(blob) = &contacts.blob {
             // No attachment can be larger.
             let limit = u32::MAX.into();
-            let list = self.service.get_attachment(blob, limit).await?;
+            let list = self.service.get_attachment(blob, None, limit).await?;
             Ok(DeviceContactsIterator::new(Bytes::from(list)))
         } else {
             Ok(DeviceContactsIterator::default())
