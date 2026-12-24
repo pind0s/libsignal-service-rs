@@ -110,6 +110,9 @@ pub enum ServiceError {
     #[error(transparent)]
     GroupsV2DecryptionError(#[from] GroupDecodingError),
 
+    #[error("not a member of the group")]
+    NotAGroupMember,
+
     #[error(transparent)]
     ZkGroupDeserializationFailure(#[from] ZkGroupDeserializationFailure),
 

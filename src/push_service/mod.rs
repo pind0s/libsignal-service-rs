@@ -29,7 +29,7 @@ pub(crate) mod response;
 pub use account::*;
 pub use cdn::*;
 pub use error::*;
-pub(crate) use response::SignalServiceResponse;
+pub(crate) use response::{error_mapper, SignalServiceResponse};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProofRequired {
@@ -67,6 +67,14 @@ pub struct MismatchedDevices {
 #[derive(Debug)]
 pub struct StaleDevices {
     pub stale_devices: Vec<DeviceId>,
+}
+
+// Signal's storage-service: controllers/GroupsController.java
+// (GET /v1/groups/)
+error_mapper! {
+    get_group_errors:
+        // 403: neither a member nor invited
+        FORBIDDEN => NotAGroupMember,
 }
 
 #[derive(Clone)]
@@ -305,7 +313,7 @@ impl PushService {
         )?
         .send()
         .await?
-        .service_error_for_status()
+        .service_error_for_status_with(get_group_errors)
         .await?
         .protobuf()
         .await
@@ -406,7 +414,9 @@ pub(crate) mod protobuf {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::configuration::SignalServers;
+    use crate::proto::WebSocketResponseMessage;
     use bytes::{Buf, Bytes};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -465,5 +475,24 @@ mod tests {
     fn serde_json_form_empty_vec() {
         // If we're trying to send and empty payload, serde_json must be able to make a Vec out of it
         assert!(serde_json::to_vec(b"").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_group_we_are_not_in_is_no_refused_login() {
+        let decoded = async |status| {
+            let answer = WebSocketResponseMessage {
+                status: Some(status),
+                ..Default::default()
+            };
+            answer.service_error_for_status_with(get_group_errors).await
+        };
+        assert!(matches!(
+            decoded(403).await,
+            Err(ServiceError::NotAGroupMember)
+        ));
+        assert!(matches!(
+            decoded(401).await,
+            Err(ServiceError::Unauthorized)
+        ));
     }
 }
