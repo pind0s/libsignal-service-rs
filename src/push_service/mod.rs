@@ -166,6 +166,10 @@ impl PushService {
         }
     }
 
+    pub fn configuration(&self) -> &ServiceConfiguration {
+        &self.cfg
+    }
+
     #[tracing::instrument(skip(self), fields(endpoint = %endpoint))]
     pub fn request(
         &self,
