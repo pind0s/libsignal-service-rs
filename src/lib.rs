@@ -93,4 +93,6 @@ pub mod protocol {
 
 pub use libsignal_account_keys;
 
+pub use usernames;
+
 pub use zkgroup;

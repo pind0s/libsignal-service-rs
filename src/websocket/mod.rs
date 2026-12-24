@@ -36,7 +36,7 @@ pub mod profile;
 pub mod registration;
 mod request;
 mod sender;
-mod usernames;
+pub mod usernames;
 
 pub use request::WebSocketRequestMessageBuilder;
 

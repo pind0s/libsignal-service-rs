@@ -2,10 +2,12 @@ use base64::{prelude::BASE64_URL_SAFE_NO_PAD, Engine};
 use libsignal_core::{Aci, ServiceIdKind};
 use libsignal_net_grpc::proto::chat::account::{
     accounts_anonymous_client::AccountsAnonymousClient,
-    accounts_client::AccountsClient, lookup_username_hash_response,
-    lookup_username_link_response, set_username_link_response,
+    accounts_client::AccountsClient, confirm_username_hash_response,
+    lookup_username_hash_response, lookup_username_link_response,
+    reserve_username_hash_response, set_username_link_response,
+    ConfirmUsernameHashRequest, DeleteUsernameHashRequest,
     LookupUsernameHashRequest, LookupUsernameLinkRequest,
-    SetUsernameLinkRequest,
+    ReserveUsernameHashRequest, SetUsernameLinkRequest,
 };
 
 use crate::content::ServiceError;
@@ -180,54 +182,153 @@ fn parse_username_link(
     Ok((handle_uuid, *entropy))
 }
 
-impl SignalWebSocket<Identified> {
-    /// Sets the account's username link to encrypt `username` and returns the
-    /// shareable `https://signal.me/#eu/...` link.
-    ///
-    /// Generates fresh entropy and, unless `keep_link_handle` is `true` and the
-    /// account already has a link handle, a fresh server-assigned handle.
-    // Based on libsignal-net
-    pub async fn set_username_link(
-        &mut self,
-        username: &usernames::Username,
-        keep_link_handle: bool,
-    ) -> Result<url::Url, ServiceError> {
-        let (entropy, ciphertext) = usernames::create_for_username(
-            &mut rand::rng(),
-            username.to_string(),
-            None,
-        )
-        .map_err(|_e| ServiceError::InvalidFrame {
-            reason: "username too long to encrypt",
-        })?;
+/// The parts of a username link, for [`generate_username_link`].
+pub struct UsernameLink {
+    pub handle: uuid::Uuid,
+    pub entropy: [u8; usernames::constants::USERNAME_LINK_ENTROPY_SIZE],
+}
 
-        use set_username_link_response::Response;
+impl UsernameLink {
+    fn new(
+        handle: &[u8],
+        entropy: [u8; usernames::constants::USERNAME_LINK_ENTROPY_SIZE],
+    ) -> Result<Self, ServiceError> {
+        let handle = uuid::Uuid::from_slice(handle).map_err(|_| {
+            ServiceError::InvalidFrame {
+                reason: "invalid username link handle",
+            }
+        })?;
+        Ok(Self { handle, entropy })
+    }
+}
+
+/// Encrypts a username for a link, with new entropy unless there's some.
+fn encrypt_for_link(
+    username: &usernames::Username,
+    entropy: Option<&[u8; usernames::constants::USERNAME_LINK_ENTROPY_SIZE]>,
+) -> Result<
+    (
+        [u8; usernames::constants::USERNAME_LINK_ENTROPY_SIZE],
+        Vec<u8>,
+    ),
+    ServiceError,
+> {
+    usernames::create_for_username(
+        &mut rand::rng(),
+        username.to_string(),
+        entropy,
+    )
+    .map_err(|_e| ServiceError::InvalidFrame {
+        reason: "username too long to encrypt",
+    })
+}
+
+// Based on libsignal-net
+impl SignalWebSocket<Identified> {
+    /// Reserves the first of these usernames that's free, for a few minutes.
+    /// The server takes 20 at most.
+    pub async fn reserve_username<'a>(
+        &mut self,
+        candidates: &'a [usernames::Username],
+    ) -> Result<&'a usernames::Username, ServiceError> {
+        use reserve_username_hash_response::Response;
+        let username_hashes: Vec<_> = candidates
+            .iter()
+            .map(|username| username.hash().to_vec())
+            .collect();
         let response = AccountsClient::new(self.grpc.authenticated()?)
-            .set_username_link(SetUsernameLinkRequest {
-                username_ciphertext: ciphertext,
-                keep_link_handle,
+            .reserve_username_hash(ReserveUsernameHashRequest {
+                username_hashes: username_hashes.clone(),
             })
             .await?
             .into_inner();
-        let handle = match response.response {
+        match response.response {
+            Some(Response::UsernameHash(reserved)) => username_hashes
+                .iter()
+                .position(|hash| *hash == reserved)
+                .map(|index| &candidates[index])
+                .ok_or(ServiceError::InvalidFrame {
+                    reason: "reserved a username that wasn't asked for",
+                }),
+            Some(Response::UsernameNotAvailable(_)) => {
+                Err(ServiceError::UsernameNotAvailable)
+            },
+            None => Err(ServiceError::InvalidFrame {
+                reason: "empty ReserveUsernameHash response",
+            }),
+        }
+    }
+
+    /// Makes a reserved username the account's, and returns its new link.
+    pub async fn confirm_username(
+        &mut self,
+        username: &usernames::Username,
+    ) -> Result<UsernameLink, ServiceError> {
+        use confirm_username_hash_response::Response;
+        let (entropy, username_ciphertext) = encrypt_for_link(username, None)?;
+        let response = AccountsClient::new(self.grpc.authenticated()?)
+            .confirm_username_hash(ConfirmUsernameHashRequest {
+                username_hash: username.hash().to_vec(),
+                zk_proof: username
+                    .proof(&rand::random())
+                    .expect("valid usernames have a proof"),
+                username_ciphertext,
+            })
+            .await?
+            .into_inner();
+        match response.response {
+            Some(Response::ConfirmedUsernameHash(confirmed)) => {
+                UsernameLink::new(&confirmed.username_link_handle, entropy)
+            },
+            Some(Response::ReservationNotFound(_)) => {
+                Err(ServiceError::UsernameNotReserved)
+            },
+            Some(Response::UsernameNotAvailable(_)) => {
+                Err(ServiceError::UsernameNotAvailable)
+            },
+            None => Err(ServiceError::InvalidFrame {
+                reason: "empty ConfirmUsernameHash response",
+            }),
+        }
+    }
+
+    /// Deletes the account's username, which also ends its link.
+    pub async fn delete_username(&mut self) -> Result<(), ServiceError> {
+        AccountsClient::new(self.grpc.authenticated()?)
+            .delete_username_hash(DeleteUsernameHashRequest {})
+            .await?;
+        Ok(())
+    }
+
+    /// Has the account's link lead to `username`, as it's spelled there.
+    ///
+    /// The link stays the same if `keep` is its entropy. Otherwise there's a
+    /// new one, and the one before ends.
+    pub async fn set_username_link(
+        &mut self,
+        username: &usernames::Username,
+        keep: Option<&[u8; usernames::constants::USERNAME_LINK_ENTROPY_SIZE]>,
+    ) -> Result<UsernameLink, ServiceError> {
+        use set_username_link_response::Response;
+        let (entropy, username_ciphertext) = encrypt_for_link(username, keep)?;
+        let response = AccountsClient::new(self.grpc.authenticated()?)
+            .set_username_link(SetUsernameLinkRequest {
+                username_ciphertext,
+                keep_link_handle: keep.is_some(),
+            })
+            .await?
+            .into_inner();
+        match response.response {
             Some(Response::UsernameLinkHandle(handle)) => {
-                uuid::Uuid::from_slice(&handle).map_err(|_| {
-                    ServiceError::InvalidFrame {
-                        reason: "invalid username link handle",
-                    }
-                })?
+                UsernameLink::new(&handle, entropy)
             },
             Some(Response::NoUsernameSet(_)) => {
-                return Err(ServiceError::UsernameHashNotSet)
+                Err(ServiceError::UsernameHashNotSet)
             },
-            None => {
-                return Err(ServiceError::InvalidFrame {
-                    reason: "empty SetUsernameLink response",
-                })
-            },
-        };
-
-        Ok(generate_username_link(handle, &entropy))
+            None => Err(ServiceError::InvalidFrame {
+                reason: "empty SetUsernameLink response",
+            }),
+        }
     }
 }
 

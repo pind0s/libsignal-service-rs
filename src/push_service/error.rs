@@ -165,6 +165,10 @@ pub enum ServiceError {
     DeviceTransferAvailable,
     #[error("no username hash is set for this account")]
     UsernameHashNotSet,
+    #[error("someone else has this username")]
+    UsernameNotAvailable,
+    #[error("the username isn't reserved for this account anymore")]
+    UsernameNotReserved,
     #[error("attachment too large")]
     AttachmentTooLarge,
     #[error("challenge token not accepted")]
