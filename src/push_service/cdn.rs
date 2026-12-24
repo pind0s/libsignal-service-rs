@@ -5,7 +5,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::{stream, TryStreamExt};
+use futures::stream;
 use reqwest::{
     header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
     multipart::Part,
@@ -21,9 +21,13 @@ use crate::{
     proto::AttachmentPointer, push_service::HttpAuthOverride,
 };
 
-use super::{PushService, ServiceError, SignalServiceResponse};
+use super::{PushService, ServiceError};
 
 const UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
+/// Signal's apps make stickers of 300 KiB at most.
+const MAX_STICKER_SIZE: u64 = 1024 * 1024;
+/// As in Signal's apps.
+const MAX_AVATAR_SIZE: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -75,11 +79,6 @@ pub struct ResumeInfo {
     pub content_start: u64,
 }
 
-pub struct AttachmentDownload<R> {
-    pub stream: R,
-    pub content_length: Option<u64>,
-}
-
 /// How long an upload may go without a new piece being taken. One can stand
 /// for several hundred KB in buffers, minutes on a slow network.
 const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -122,13 +121,17 @@ impl PushService {
         }
     }
 
+    /// Download an attachment, still encrypted. Fails with
+    /// [`ServiceError::AttachmentTooLarge`] if it's larger than `limit`.
     pub async fn get_attachment(
-        &mut self,
+        &self,
         ptr: &AttachmentPointer,
-    ) -> Result<
-        AttachmentDownload<impl futures::io::AsyncRead + Send + Unpin>,
-        ServiceError,
-    > {
+        limit: u64,
+    ) -> Result<Vec<u8>, ServiceError> {
+        // Its sender says so, which spares the download.
+        if u64::from(ptr.size()) > limit {
+            return Err(ServiceError::AttachmentTooLarge);
+        }
         let path = match ptr.attachment_identifier.as_ref() {
             Some(AttachmentIdentifier::CdnId(id)) => {
                 format!("attachments/{}", id)
@@ -142,48 +145,64 @@ impl PushService {
                 });
             },
         };
-        self.get_from_cdn(ptr.cdn_number(), &path).await
+        // Padding adds a twentieth at most, and encryption a bit more.
+        let limit = limit + limit / 20 + 1024;
+        self.download(Endpoint::cdn(ptr.cdn_number(), path), limit)
+            .await
+    }
+
+    /// Still encrypted, see [`crate::sticker_cipher`].
+    pub async fn get_sticker_pack_manifest(
+        &self,
+        pack_id: &str,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let path = format!("/stickers/{pack_id}/manifest.proto");
+        self.download(Endpoint::cdn(0, path), MAX_STICKER_SIZE)
+            .await
+    }
+
+    /// Still encrypted, see [`crate::sticker_cipher`].
+    pub async fn get_sticker(
+        &self,
+        pack_id: &str,
+        sticker_id: u32,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let path = format!("/stickers/{pack_id}/full/{sticker_id}");
+        self.download(Endpoint::cdn(0, path), MAX_STICKER_SIZE)
+            .await
+    }
+
+    /// The avatar of a profile or a group, still encrypted.
+    pub async fn get_avatar(
+        &self,
+        path: &str,
+    ) -> Result<Vec<u8>, ServiceError> {
+        self.download(Endpoint::cdn(0, path), MAX_AVATAR_SIZE).await
     }
 
     #[tracing::instrument(skip(self))]
-    pub(crate) async fn get_from_cdn(
-        &mut self,
-        cdn_id: u32,
-        path: &str,
-    ) -> Result<
-        AttachmentDownload<impl futures::io::AsyncRead + Send + Unpin>,
-        ServiceError,
-    > {
-        let response = self
+    async fn download(
+        &self,
+        endpoint: Endpoint<'_>,
+        limit: u64,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let mut response = self
             .request(
                 Method::GET,
-                Endpoint::cdn(cdn_id, path),
+                endpoint,
                 HttpAuthOverride::Unidentified, // CDN requests are always without authentication
             )?
             .send()
             .await?
             .error_for_status()?;
-        let content_length = match response.headers().get(CONTENT_LENGTH) {
-            Some(value) => {
-                match value.to_str().ok().and_then(|value| value.parse().ok()) {
-                    Some(value) => Some(value),
-                    None => {
-                        tracing::warn!("invalid Content-Length header");
-                        None
-                    },
-                }
-            },
-            None => None,
-        };
-        let response_stream = response
-            .bytes_stream()
-            .map_err(io::Error::other)
-            .into_async_read();
-
-        Ok(AttachmentDownload {
-            stream: response_stream,
-            content_length,
-        })
+        let mut file = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if (file.len() + chunk.len()) as u64 > limit {
+                return Err(ServiceError::AttachmentTooLarge);
+            }
+            file.extend_from_slice(&chunk);
+        }
+        Ok(file)
     }
 
     #[tracing::instrument(skip(self), level=tracing::Level::TRACE)]
@@ -400,8 +419,7 @@ impl PushService {
             .multipart(form);
         self.send_upload(request, progress)
             .await?
-            .service_error_for_status()
-            .await?;
+            .error_for_status()?;
 
         Ok(key)
     }
@@ -557,6 +575,37 @@ mod tests {
         tokio::time::pause();
         tokio::time::advance(duration).await;
         tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn a_download_stops_at_its_limit_and_a_refused_one_says_so() {
+        let service = PushService::new(SignalServers::Staging, None, "test");
+        let download = async |answer: &str, limit| {
+            let listener = listen();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let serve = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read(&mut socket, 1).await;
+                socket.write_all(answer.as_bytes()).await.unwrap();
+                socket
+            };
+            let endpoint = Endpoint::Absolute(url.parse().unwrap());
+            tokio::join!(service.download(endpoint, limit), serve).0
+        };
+        let file = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nfile";
+        assert_eq!(download(file, 4).await.unwrap(), b"file");
+        assert!(matches!(
+            download(file, 3).await,
+            Err(ServiceError::AttachmentTooLarge)
+        ));
+        let gone = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+        assert!(matches!(
+            download(gone, 4).await,
+            Err(ServiceError::UnhandledResponseCode {
+                status: StatusCode::NOT_FOUND,
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

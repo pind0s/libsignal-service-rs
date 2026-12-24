@@ -49,31 +49,11 @@ impl MessageReceiver {
         impl Iterator<Item = Result<Contact, ParseContactError>>,
         ServiceError,
     > {
-        if let Some(ref blob) = contacts.blob {
-            use futures::io::AsyncReadExt;
-
-            const MAX_DOWNLOAD_RETRIES: u8 = 3;
-            let mut retries = 0;
-
-            let mut stream = loop {
-                let r = self.service.get_attachment(blob).await;
-                match r {
-                    Ok(download) => break download.stream,
-                    Err(ServiceError::Timeout { .. }) => {
-                        tracing::warn!("get_attachment timed out, retrying");
-                        retries += 1;
-                        if retries >= MAX_DOWNLOAD_RETRIES {
-                            return Err(ServiceError::Timeout {
-                                reason: "too many retries",
-                            });
-                        }
-                    },
-                    Err(e) => return Err(e),
-                }
-            };
-
-            let mut ciphertext = Vec::new();
-            stream.read_to_end(&mut ciphertext).await?;
+        if let Some(blob) = &contacts.blob {
+            // No attachment can be larger.
+            let limit = u32::MAX.into();
+            let mut ciphertext =
+                self.service.get_attachment(blob, limit).await?;
 
             let key: [u8; 64] =
                 blob.key().try_into().map_err(|_| ServiceError::MacError)?;

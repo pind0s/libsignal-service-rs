@@ -171,7 +171,7 @@ pub enum ServiceError {
     ChallengeNotAccepted,
 
     #[error("HTTP reqwest error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
 
     #[error(transparent)]
     Curve(#[from] CurveError),
@@ -206,6 +206,19 @@ impl From<signal_crypto::HpkeError> for ServiceError {
 impl From<FingerprintError> for ServiceError {
     fn from(value: FingerprintError) -> Self {
         ServiceError::Fingerprint(value)
+    }
+}
+
+impl From<reqwest::Error> for ServiceError {
+    fn from(error: reqwest::Error) -> Self {
+        match error.status() {
+            Some(status) => Self::UnhandledResponseCode {
+                status,
+                body: String::new(),
+            },
+            // The URL can name people.
+            None => Self::Http(error.without_url()),
+        }
     }
 }
 

@@ -230,19 +230,11 @@ impl PushService {
             credentials.and_then(|c| c.authorization()).as_ref(),
             &self.user_agent,
         )?;
-        let unidentified_push_service = PushService {
-            servers: self.servers,
-            cfg: self.cfg.clone(),
-            credentials: None,
-            client: self.client.clone(),
-            upload_client: self.upload_client.clone(),
-            user_agent: self.user_agent.clone(),
-        };
         let (ws, task) = SignalWebSocket::new(
             ws,
             grpc,
             keepalive_path.to_owned(),
-            unidentified_push_service,
+            self.servers,
         );
         let task = task.instrument(span);
         tokio::task::spawn(task);

@@ -19,7 +19,6 @@ use tracing::debug;
 
 use crate::configuration::SignalServers;
 use crate::grpc::GrpcChannels;
-use crate::prelude::PushService;
 use crate::proto::{
     web_socket_message, WebSocketMessage, WebSocketRequestMessage,
     WebSocketResponseMessage,
@@ -37,7 +36,6 @@ pub mod profile;
 pub mod registration;
 mod request;
 mod sender;
-pub mod stickers;
 mod usernames;
 
 pub use request::WebSocketRequestMessageBuilder;
@@ -86,8 +84,7 @@ impl WebSocketType for Unidentified {}
 #[derive(Clone)]
 pub struct SignalWebSocket<C: WebSocketType> {
     _type: PhantomData<C>,
-    // XXX: at the end of the migration, this should be CDN operations only
-    pub(crate) unidentified_push_service: PushService,
+    servers: SignalServers,
     grpc: GrpcChannels,
     inner: Arc<Mutex<SignalWebSocketInner>>,
     request_sink: mpsc::Sender<(
@@ -389,7 +386,7 @@ impl<C: WebSocketType> SignalWebSocket<C> {
         ws: WebSocket,
         grpc: GrpcChannels,
         keep_alive_path: String,
-        unidentified_push_service: PushService,
+        servers: SignalServers,
     ) -> (Self, impl Future<Output = ()>) {
         // Create process
         let (incoming_request_sink, incoming_request_stream) =
@@ -422,7 +419,7 @@ impl<C: WebSocketType> SignalWebSocket<C> {
             Self {
                 _type: PhantomData,
                 request_sink: outgoing_request_sink,
-                unidentified_push_service,
+                servers,
                 grpc,
                 inner: Arc::new(Mutex::new(SignalWebSocketInner {
                     stream: Some(SignalRequestStream {
@@ -435,7 +432,7 @@ impl<C: WebSocketType> SignalWebSocket<C> {
     }
 
     pub fn servers(&self) -> SignalServers {
-        self.unidentified_push_service.servers
+        self.servers
     }
 
     pub fn is_closed(&self) -> bool {
@@ -529,8 +526,7 @@ mod tests {
     type ServerSocket = WebSocketStream<TokioAdapter<TcpStream>>;
 
     async fn connect() -> (SignalWebSocket<Unidentified>, ServerSocket) {
-        let push_service =
-            PushService::new(SignalServers::Staging, None, "test");
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let grpc =
             GrpcChannels::new(&SignalServers::Staging.into(), None, "test")
                 .unwrap();
@@ -552,7 +548,7 @@ mod tests {
             ws,
             grpc,
             "/v1/keepalive".to_owned(),
-            push_service,
+            SignalServers::Staging,
         );
         tokio::spawn(process);
         tokio::task::yield_now().await;

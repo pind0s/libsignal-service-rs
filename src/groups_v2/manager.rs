@@ -13,13 +13,11 @@ use crate::{
         HttpAuth, HttpAuthOverride, ServiceIds, SignalServiceResponse,
     },
     utils::BASE64_RELAXED,
-    websocket::{self, SignalWebSocket},
 };
 
 use base64::prelude::*;
 use bytes::Bytes;
 use chrono::{Days, NaiveDate, NaiveTime, Utc};
-use futures::AsyncReadExt;
 use rand::{CryptoRng, Rng};
 use reqwest::Method;
 use serde::Deserialize;
@@ -137,7 +135,6 @@ impl<T: CredentialsCache> CredentialsCache for &mut T {
 pub struct GroupsManager<C: CredentialsCache> {
     service_ids: ServiceIds,
     identified_push_service: PushService,
-    unidentified_websocket: SignalWebSocket<websocket::Unidentified>,
     credentials_cache: C,
     server_public_params: ServerPublicParams,
 }
@@ -146,14 +143,12 @@ impl<C: CredentialsCache> GroupsManager<C> {
     pub fn new(
         service_ids: ServiceIds,
         identified_push_service: PushService,
-        unidentified_websocket: SignalWebSocket<websocket::Unidentified>,
         credentials_cache: C,
         server_public_params: ServerPublicParams,
     ) -> Self {
         Self {
             service_ids,
             identified_push_service,
-            unidentified_websocket,
             credentials_cache,
             server_public_params,
         }
@@ -376,17 +371,12 @@ impl<C: CredentialsCache> GroupsManager<C> {
         fields(path = %path[..4.min(path.len())]),
     )]
     pub async fn retrieve_avatar(
-        &mut self,
+        &self,
         path: &str,
         group_secret_params: GroupSecretParams,
     ) -> Result<Option<Vec<u8>>, ServiceError> {
-        let mut encrypted_avatar = self
-            .unidentified_websocket
-            .retrieve_groups_v2_profile_avatar(path)
-            .await?;
-        let mut result = Vec::with_capacity(10 * 1024 * 1024);
-        encrypted_avatar.read_to_end(&mut result).await?;
-        Ok(GroupOperations::new(group_secret_params).decrypt_avatar(&result))
+        let avatar = self.identified_push_service.get_avatar(path).await?;
+        Ok(GroupOperations::new(group_secret_params).decrypt_avatar(&avatar))
     }
 
     pub fn decrypt_group_context(
