@@ -41,7 +41,9 @@ pub use crate::account_manager::{
     ProfileManagerError,
 };
 pub use crate::service_address::*;
-pub use crate::storage_service::{StorageService, StorageServiceError};
+pub use crate::storage_service::{
+    ReadItem, StorageService, StorageServiceError,
+};
 
 pub const USER_AGENT: &str =
     concat!(env!("CARGO_PKG_NAME"), "-rs-", env!("CARGO_PKG_VERSION"));

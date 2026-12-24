@@ -34,7 +34,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use prost::Message;
 use rand::TryRngCore;
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use sha2::Sha256;
 
@@ -42,7 +42,7 @@ use crate::configuration::Endpoint;
 use crate::master_key::StorageServiceKey;
 use crate::proto::{
     ManifestRecord, ReadOperation, StorageItem, StorageItems, StorageManifest,
-    StorageRecord,
+    StorageRecord, WriteOperation,
 };
 use crate::push_service::protobuf::ProtobufResponseExt;
 use crate::push_service::SignalServiceResponse;
@@ -61,6 +61,8 @@ pub enum StorageServiceError {
     /// because there's nothing the caller can do differently.
     #[error("invalid storage service blob")]
     Invalid,
+    #[error("another device wrote to the storage service first")]
+    Conflict,
     #[error("network / service error: {0}")]
     Service(#[from] ServiceError),
 }
@@ -83,6 +85,9 @@ struct StorageAuthResponse {
     username: String,
     password: String,
 }
+
+/// An item's key, and the record in it.
+pub type ReadItem = (Vec<u8>, Result<StorageRecord, StorageServiceError>);
 
 /// Authenticated Storage Service handle.
 ///
@@ -180,12 +185,13 @@ impl StorageService {
     /// `record_ikm` is [`ManifestRecord::record_ikm`] (empty on legacy
     /// accounts, in which case the per-item key is derived from the storage
     /// key directly). Items the server doesn't return are simply absent from
-    /// the result.
+    /// the result. The others come with their key, and one that can't be
+    /// decrypted doesn't keep the rest from being read.
     pub async fn read_items(
         &self,
         keys: Vec<Vec<u8>>,
         record_ikm: Option<&[u8]>,
-    ) -> Result<Vec<StorageRecord>, StorageServiceError> {
+    ) -> Result<Vec<ReadItem>, StorageServiceError> {
         let body = ReadOperation { read_key: keys };
         let mut buf = Vec::with_capacity(body.encoded_len());
         body.encode(&mut buf).expect("infallible encode into Vec");
@@ -206,11 +212,59 @@ impl StorageService {
             .protobuf()
             .await?;
 
-        items
-            .items
-            .iter()
-            .map(|item| Self::decrypt_item(&self.storage_key, item, record_ikm))
-            .collect()
+        let read = |item: StorageItem| {
+            let record =
+                Self::decrypt_item(&self.storage_key, &item, record_ikm);
+            (item.key, record)
+        };
+        Ok(items.items.into_iter().map(read).collect())
+    }
+
+    /// Replace the manifest, and at once insert items and delete others by
+    /// key.
+    ///
+    /// Fails with [`StorageServiceError::Conflict`] unless the manifest's
+    /// version is the one right after the server's.
+    pub async fn write(
+        &self,
+        manifest: &ManifestRecord,
+        insert: &[(Vec<u8>, StorageRecord)],
+        delete: &[Vec<u8>],
+    ) -> Result<(), StorageServiceError> {
+        let record_ikm = Some(&manifest.record_ikm[..]);
+        let seal = |(key, record): &(Vec<u8>, StorageRecord)| {
+            Self::encrypt_item(
+                &self.storage_key,
+                key.clone(),
+                record,
+                record_ikm,
+            )
+        };
+        let operation = WriteOperation {
+            manifest: Some(Self::encrypt_manifest(&self.storage_key, manifest)),
+            insert_item: insert.iter().map(seal).collect(),
+            delete_key: delete.to_vec(),
+            clear_all: false,
+        };
+        let response = self
+            .service
+            .request(
+                Method::PUT,
+                // Else a refusal brings the whole manifest along.
+                Endpoint::storage(
+                    "/v1/storage?sendRemoteManifestOnConflict=false",
+                ),
+                HttpAuthOverride::Identified(self.credentials.clone()),
+            )?
+            .header("Content-Type", "application/x-protobuf")
+            .body(operation.encode_to_vec())
+            .send()
+            .await?;
+        if response.status() == StatusCode::CONFLICT {
+            return Err(StorageServiceError::Conflict);
+        }
+        response.service_error_for_status().await?;
+        Ok(())
     }
 
     // -- crypto ------------------------------------------------------------
@@ -395,22 +449,28 @@ mod tests {
         );
     }
 
+    /// Worked out apart from this crate, the way Signal-Desktop does it:
+    /// `deriveStorageManifestKey` and `deriveStorageItemKey` in `Crypto.node.ts`.
     #[test]
-    fn modern_and_legacy_keys_differ() {
-        let storage_key = StorageServiceKey { inner: [3u8; 32] };
-        let raw_id = [5u8; 16];
-        let legacy = StorageService::item_key(&storage_key, &raw_id, None);
-        let modern =
-            StorageService::item_key(&storage_key, &raw_id, Some(&[4u8; 32]));
-        assert_ne!(legacy, modern);
-    }
-
-    #[test]
-    fn manifest_key_changes_with_version() {
-        let storage_key = StorageServiceKey { inner: [1u8; 32] };
-        assert_ne!(
-            StorageService::manifest_key(&storage_key, 1),
-            StorageService::manifest_key(&storage_key, 2)
+    fn keys_are_those_of_signal_s_apps() {
+        let storage_key = StorageServiceKey { inner: [7; 32] };
+        let raw_id: Vec<u8> = (0..16).collect();
+        let item_key = |record_ikm| {
+            StorageService::item_key(&storage_key, &raw_id, record_ikm)
+        };
+        let hex_keys = [
+            StorageService::manifest_key(&storage_key, 42),
+            item_key(None),
+            item_key(Some(&[9; 32])),
+        ]
+        .map(hex::encode);
+        assert_eq!(
+            hex_keys,
+            [
+                "95ac03edd5646259786f25f1b2b16a352d07692ab29ab8354f5f8639161e46f4",
+                "154b865356f2802ce0d030b288986fb2556d7c75683a2ec9c134b1ab52d9fcce",
+                "9879e51807f0cbf9c85804d1a54affd18b013c67db279d893c90ab1ab1b7828f",
+            ]
         );
     }
 
