@@ -111,9 +111,6 @@ pub type SendMessageResult = Result<SentMessage, MessageSenderError>;
 #[derive(Debug, Clone)]
 pub struct SentMessage {
     pub recipient: ServiceId,
-    /// The recipient's devices it went to, to answer retry requests only
-    /// from them.
-    pub devices: Vec<DeviceId>,
     pub used_identity_key: IdentityKey,
     pub unidentified: bool,
     pub needs_sync: bool,
@@ -393,9 +390,12 @@ where
         // only send a sync message when sending to self and skip the rest of the process
         if message_to_self && is_multi_device && !sync_message {
             debug!("sending note to self");
-            if let Some(sync_message) =
-                sent_transcript(Some(recipient), content_body, timestamp, &[])
-            {
+            if let Some(sync_message) = sent_transcript(
+                Some(recipient),
+                content_body.into_proto(),
+                timestamp,
+                [],
+            ) {
                 return self
                     .try_send_message(
                         *recipient,
@@ -526,9 +526,15 @@ where
         timestamp: u64,
         results: &[SendMessageResult],
     ) {
-        let Some(transcript) =
-            sent_transcript(recipient, content_body, timestamp, results)
-        else {
+        if nobody_got_it(recipient, results) {
+            return;
+        }
+        let Some(transcript) = sent_transcript(
+            recipient,
+            content_body.into_proto(),
+            timestamp,
+            results.iter().flatten(),
+        ) else {
             return;
         };
         debug!("sending multi-device sync message");
@@ -548,7 +554,7 @@ where
     }
 
     /// Send `content` to a recipient and nobody else: our own devices get no
-    /// copy.
+    /// copy, which [`sent_transcript`] makes.
     ///
     /// The retry request of a
     /// [`DecryptionFailure`](crate::cipher::DecryptionFailure) goes to its
@@ -636,10 +642,6 @@ where
                 return Err(MessageSenderError::NoMessagesToSend);
             };
 
-            let devices = messages
-                .iter()
-                .map(|message| message.destination_device_id)
-                .collect();
             let messages = OutgoingPushMessages {
                 destination: recipient,
                 timestamp: message.timestamp,
@@ -666,7 +668,6 @@ where
                     tracing::debug!("message sent!");
                     return Ok(SentMessage {
                         recipient,
-                        devices,
                         used_identity_key,
                         unidentified: unidentified_access.is_some(),
                         needs_sync,
@@ -994,84 +995,76 @@ where
     }
 }
 
-/// What tells our other devices of a sent message: nothing if it is of a kind
-/// they don't need, or if nobody got it. Without any `results` there was nobody
-/// else to send it to, as in a note to self or a group with only us in it.
-fn sent_transcript(
+/// Whether a message reached nobody, though somebody was to get it. Without any
+/// `results` nobody was, as with a note to self or a group with only us in it.
+fn nobody_got_it(
     recipient: Option<&ServiceId>,
-    content_body: ContentBody,
-    timestamp: u64,
     results: &[SendMessageResult],
-) -> Option<ContentBody> {
-    use sync_message::sent::UnidentifiedDeliveryStatus;
+) -> bool {
     // A group's members who left Signal don't count, as in Signal's apps.
     let failed = |result: &SendMessageResult| match result {
         Err(MessageSenderError::NotFound { .. }) => recipient.is_some(),
         result => result.is_err(),
     };
-    if !results.iter().any(Result::is_ok) && results.iter().any(failed) {
-        return None;
-    }
-    let (message, edit_message) = match content_body {
-        ContentBody::DataMessage(m) => (Some(m), None),
-        ContentBody::EditMessage(m) => (None, Some(m)),
-        content_body => {
-            tracing::trace!(?content_body, "not syncing to self");
+    !results.iter().any(Result::is_ok) && results.iter().any(failed)
+}
+
+/// What tells our other devices of a message we just sent, to a group if there's
+/// no `recipient`. None if it is of a kind they don't need.
+///
+/// `reached` is everyone who got it.
+pub fn sent_transcript<'a>(
+    recipient: Option<&ServiceId>,
+    content: crate::proto::Content,
+    timestamp: u64,
+    reached: impl IntoIterator<Item = &'a SentMessage>,
+) -> Option<ContentBody> {
+    use crate::proto::content::Content;
+    use sync_message::sent::UnidentifiedDeliveryStatus;
+
+    let (message, edit_message) = match content.content {
+        Some(Content::DataMessage(message)) => (Some(message), None),
+        Some(Content::EditMessage(edit)) => (None, Some(edit)),
+        content => {
+            tracing::trace!(?content, "not syncing to self");
             return None;
         },
     };
-    let unidentified_status: Vec<UnidentifiedDeliveryStatus> = results
-        .iter()
-        .filter_map(|result| result.as_ref().ok())
-        .map(|sent| {
-            let SentMessage {
-                recipient,
-                unidentified,
-                used_identity_key,
-                ..
-            } = sent;
-            UnidentifiedDeliveryStatus {
-                destination_service_id: Some(recipient.service_id_string()),
-                destination_service_id_binary: Some(
-                    recipient.service_id_binary(),
-                ),
-                unidentified: Some(*unidentified),
-                destination_pni_identity_key: Some(
-                    used_identity_key.serialize().into(),
-                ),
-            }
-        })
-        .collect();
-    Some(ContentBody::SynchronizeMessage(SyncMessage {
-        content: Some(sync_message::Content::Sent(sync_message::Sent {
-            destination_service_id: recipient.map(ServiceId::service_id_string),
-            destination_service_id_binary: recipient
-                .map(ServiceId::service_id_binary),
-            destination_e164: None,
-            expiration_start_timestamp: message
-                .as_ref()
-                .and_then(|m| m.expire_timer)
-                .map(|_| timestamp),
-            message,
-            edit_message,
-            timestamp: Some(timestamp),
-            unidentified_status,
-            ..Default::default()
-        })),
-        ..SyncMessage::with_padding(&mut rng())
-    }))
+    let delivery_status = |sent: &SentMessage| {
+        let is_pni = matches!(sent.recipient, ServiceId::Pni(_));
+        UnidentifiedDeliveryStatus {
+            destination_service_id: Some(sent.recipient.service_id_string()),
+            destination_service_id_binary: Some(
+                sent.recipient.service_id_binary(),
+            ),
+            unidentified: Some(sent.unidentified),
+            destination_pni_identity_key: is_pni
+                .then(|| sent.used_identity_key.serialize().into()),
+        }
+    };
+    let sent = sync_message::Sent {
+        destination_service_id: recipient.map(ServiceId::service_id_string),
+        destination_service_id_binary: recipient
+            .map(ServiceId::service_id_binary),
+        timestamp: Some(timestamp),
+        message,
+        edit_message,
+        // If it disappears, its time starts now on all our devices.
+        expiration_start_timestamp: Some(Utc::now().timestamp_millis() as u64),
+        unidentified_status: reached.into_iter().map(delivery_status).collect(),
+        ..Default::default()
+    };
+    Some(SyncMessage::from(sent).into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::DataMessage;
 
     fn sent() -> SendMessageResult {
         let identity = IdentityKeyPair::generate(&mut rng());
         Ok(SentMessage {
             recipient: Aci::from(Uuid::from_u128(1)).into(),
-            devices: vec![*DEFAULT_DEVICE_ID],
             used_identity_key: *identity.identity_key(),
             unidentified: true,
             needs_sync: false,
@@ -1084,24 +1077,14 @@ mod tests {
 
     #[test]
     fn our_devices_hear_only_of_messages_that_went_out() {
-        let transcript = |results: &[SendMessageResult]| {
-            sent_transcript(None, DataMessage::default().into(), 1, results)
-        };
-
-        assert!(transcript(&[failed()]).is_none());
-        assert!(transcript(&[failed(), failed()]).is_none());
-        assert!(transcript(&[sent()]).is_some());
-        assert!(transcript(&[failed(), sent()]).is_some());
-        // Only us in the group.
-        assert!(transcript(&[]).is_some());
-        let left = || {
-            let service_id = Aci::from(Uuid::from_u128(2)).into();
-            Err(MessageSenderError::NotFound { service_id })
-        };
-        assert!(transcript(&[left()]).is_some());
-        assert!(transcript(&[left(), failed()]).is_none());
         let person = ServiceId::from(Aci::from(Uuid::from_u128(2)));
-        let message = DataMessage::default().into();
-        assert!(sent_transcript(Some(&person), message, 1, &[left()]).is_none());
+        let left = || Err(MessageSenderError::NotFound { service_id: person });
+        assert!(nobody_got_it(None, &[failed()]));
+        assert!(nobody_got_it(None, &[left(), failed()]));
+        assert!(!nobody_got_it(None, &[failed(), sent()]));
+        // Only us in the group, and only us left in it.
+        assert!(!nobody_got_it(None, &[]));
+        assert!(!nobody_got_it(None, &[left()]));
+        assert!(nobody_got_it(Some(&person), &[left()]));
     }
 }
