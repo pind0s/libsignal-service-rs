@@ -182,17 +182,16 @@ fn parse_username_link(
     Ok((handle_uuid, *entropy))
 }
 
+type LinkEntropy = [u8; usernames::constants::USERNAME_LINK_ENTROPY_SIZE];
+
 /// The parts of a username link, for [`generate_username_link`].
 pub struct UsernameLink {
     pub handle: uuid::Uuid,
-    pub entropy: [u8; usernames::constants::USERNAME_LINK_ENTROPY_SIZE],
+    pub entropy: LinkEntropy,
 }
 
 impl UsernameLink {
-    fn new(
-        handle: &[u8],
-        entropy: [u8; usernames::constants::USERNAME_LINK_ENTROPY_SIZE],
-    ) -> Result<Self, ServiceError> {
+    fn new(handle: &[u8], entropy: LinkEntropy) -> Result<Self, ServiceError> {
         let handle = uuid::Uuid::from_slice(handle).map_err(|_| {
             ServiceError::InvalidFrame {
                 reason: "invalid username link handle",
@@ -205,14 +204,8 @@ impl UsernameLink {
 /// Encrypts a username for a link, with new entropy unless there's some.
 fn encrypt_for_link(
     username: &usernames::Username,
-    entropy: Option<&[u8; usernames::constants::USERNAME_LINK_ENTROPY_SIZE]>,
-) -> Result<
-    (
-        [u8; usernames::constants::USERNAME_LINK_ENTROPY_SIZE],
-        Vec<u8>,
-    ),
-    ServiceError,
-> {
+    entropy: Option<&LinkEntropy>,
+) -> Result<(LinkEntropy, Vec<u8>), ServiceError> {
     usernames::create_for_username(
         &mut rand::rng(),
         username.to_string(),
@@ -307,7 +300,7 @@ impl SignalWebSocket<Identified> {
     pub async fn set_username_link(
         &mut self,
         username: &usernames::Username,
-        keep: Option<&[u8; usernames::constants::USERNAME_LINK_ENTROPY_SIZE]>,
+        keep: Option<&LinkEntropy>,
     ) -> Result<UsernameLink, ServiceError> {
         use set_username_link_response::Response;
         let (entropy, username_ciphertext) = encrypt_for_link(username, keep)?;

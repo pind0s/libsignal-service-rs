@@ -247,6 +247,8 @@ impl From<reqwest_websocket::Error> for ServiceError {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use reqwest_websocket::HandshakeError;
 
     use super::*;
@@ -258,9 +260,9 @@ mod tests {
             ServiceError::from(reqwest_websocket::Error::Handshake(error))
         };
         for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
-            assert!(matches!(answer(status), ServiceError::Unauthorized));
+            assert_matches!(answer(status), ServiceError::Unauthorized);
         }
         let busy = answer(StatusCode::SERVICE_UNAVAILABLE);
-        assert!(matches!(busy, ServiceError::WsError(_)));
+        assert_matches!(busy, ServiceError::WsError(_));
     }
 }

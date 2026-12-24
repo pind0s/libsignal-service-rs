@@ -87,7 +87,7 @@ pub struct ResumeInfo {
 
 /// How long an upload may go without a new piece being taken. One can stand
 /// for several hundred KB in buffers, minutes on a slow network.
-const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// A body that tells each time a piece of it is taken to be sent.
 fn upload_body(content: Vec<u8>) -> (Body, watch::Receiver<()>) {
@@ -136,9 +136,8 @@ impl PushService {
         limit: u64,
     ) -> Result<Vec<u8>, ServiceError> {
         // Its sender says so, which spares the download.
-        if u64::from(ptr.size()) > limit {
-            return Err(ServiceError::AttachmentTooLarge);
-        }
+        (u64::from(ptr.size()) <= limit)
+            .ok_or(ServiceError::AttachmentTooLarge)?;
         let path = match ptr.attachment_identifier.as_ref() {
             Some(AttachmentIdentifier::CdnId(id)) => {
                 format!("attachments/{}", id)
@@ -224,10 +223,9 @@ impl PushService {
             .error_for_status()?;
         let mut file = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if (file.len() + chunk.len()) as u64 > limit {
-                return Err(ServiceError::AttachmentTooLarge);
-            }
             file.extend_from_slice(&chunk);
+            (file.len() as u64 <= limit)
+                .ok_or(ServiceError::AttachmentTooLarge)?;
         }
         Ok(file)
     }
@@ -563,11 +561,10 @@ fn open_attachment(
     ptr: &AttachmentPointer,
     mut file: Vec<u8>,
 ) -> Result<Vec<u8>, ServiceError> {
-    if Sha256::digest(&file)[..] != *ptr.digest() {
-        return Err(ServiceError::MacError);
-    }
-    let key = ptr.key().try_into().map_err(|_| ServiceError::MacError)?;
-    decrypt_in_place(key, &mut file)?;
+    (Sha256::digest(&file)[..] == *ptr.digest())
+        .ok_or(ServiceError::MacError)?;
+    let key = ptr.key().as_array().ok_or(ServiceError::MacError)?;
+    decrypt_in_place(*key, &mut file)?;
     // What comes after it is padding.
     file.truncate(ptr.size() as usize);
     Ok(file)
@@ -575,6 +572,8 @@ fn open_attachment(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpSocket, TcpStream},
@@ -637,18 +636,18 @@ mod tests {
         };
         let file = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nfile";
         assert_eq!(download(file, 4).await.unwrap(), b"file");
-        assert!(matches!(
+        assert_matches!(
             download(file, 3).await,
             Err(ServiceError::AttachmentTooLarge)
-        ));
+        );
         let gone = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
-        assert!(matches!(
+        assert_matches!(
             download(gone, 4).await,
             Err(ServiceError::UnhandledResponseCode {
                 status: StatusCode::NOT_FOUND,
                 ..
             })
-        ));
+        );
     }
 
     #[test]
@@ -667,10 +666,10 @@ mod tests {
             digest: Some(vec![3; 32]),
             ..ptr
         };
-        assert!(matches!(
+        assert_matches!(
             open_attachment(&of_another, file),
             Err(ServiceError::MacError)
-        ));
+        );
     }
 
     #[tokio::test]
@@ -701,7 +700,7 @@ mod tests {
         };
         let (response, _socket) = tokio::join!(upload(&listener), serve);
         let error = response.unwrap_err();
-        assert!(matches!(error, ServiceError::Timeout { .. }), "{error}");
+        assert_matches!(error, ServiceError::Timeout { .. });
     }
 
     #[tokio::test]
@@ -715,6 +714,6 @@ mod tests {
         };
         let (response, _socket) = tokio::join!(upload(&listener), serve);
         let error = response.unwrap_err();
-        assert!(matches!(error, ServiceError::Timeout { .. }), "{error}");
+        assert_matches!(error, ServiceError::Timeout { .. });
     }
 }

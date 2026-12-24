@@ -410,6 +410,8 @@ pub(crate) mod protobuf {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::configuration::SignalServers;
     use crate::proto::WebSocketResponseMessage;
@@ -482,13 +484,7 @@ mod tests {
             };
             answer.service_error_for_status_with(get_group_errors).await
         };
-        assert!(matches!(
-            decoded(403).await,
-            Err(ServiceError::NotAGroupMember)
-        ));
-        assert!(matches!(
-            decoded(401).await,
-            Err(ServiceError::Unauthorized)
-        ));
+        assert_matches!(decoded(403).await, Err(ServiceError::NotAGroupMember));
+        assert_matches!(decoded(401).await, Err(ServiceError::Unauthorized));
     }
 }

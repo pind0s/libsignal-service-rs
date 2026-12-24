@@ -260,9 +260,8 @@ impl StorageService {
             .body(operation.encode_to_vec())
             .send()
             .await?;
-        if response.status() == StatusCode::CONFLICT {
-            return Err(StorageServiceError::Conflict);
-        }
+        (response.status() != StatusCode::CONFLICT)
+            .ok_or(StorageServiceError::Conflict)?;
         response.service_error_for_status().await?;
         Ok(())
     }

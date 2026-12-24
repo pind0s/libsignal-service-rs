@@ -789,6 +789,8 @@ pub async fn get_preferred_protocol_address<S: SessionStore>(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use libsignal_protocol::{
         create_sender_key_distribution_message, IdentityKeyPair,
         IdentityKeyStore,
@@ -1069,12 +1071,12 @@ mod tests {
 
             let error = bob.read(envelope).await.unwrap_err();
 
-            assert!(matches!(
+            assert_matches!(
                 error,
                 ServiceError::SignalProtocolError(
                     SignalProtocolError::DuplicatedMessage(..)
                 )
-            ));
+            );
         }
     }
 }

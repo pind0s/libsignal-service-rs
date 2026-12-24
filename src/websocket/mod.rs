@@ -513,6 +513,8 @@ impl WebSocketResponseMessage {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use async_tungstenite::{
         tokio::{accept_async, TokioAdapter},
         tungstenite, WebSocketStream,
@@ -636,7 +638,7 @@ mod tests {
         stall(push_service::KEEPALIVE_TIMEOUT_SECONDS).await;
 
         let error = response.await.unwrap().unwrap_err();
-        assert!(matches!(error, ServiceError::WsClosing { .. }), "{error}");
+        assert_matches!(error, ServiceError::WsClosing { .. });
         assert!(ws.is_closed());
     }
 }
