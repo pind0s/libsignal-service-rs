@@ -6,7 +6,7 @@ use libsignal_net_grpc::proto::chat::messages::{
     messages_client::MessagesClient,
     send_message_authenticated_sender_response, send_message_response,
     send_sealed_sender_message_request, ChallengeRequired,
-    IndividualRecipientMessageBundle, MismatchedDevices,
+    IndividualRecipientMessageBundle, MismatchedDevices, ReportMessageRequest,
     SendAuthenticatedSenderMessageRequest, SendMessageType,
     SendSealedSenderMessageRequest, SendSyncMessageRequest,
 };
@@ -99,6 +99,25 @@ impl<C: WebSocketType> SignalWebSocket<C> {
             },
             None => Err(ServiceError::empty_send_response()),
         }
+    }
+}
+
+impl SignalWebSocket<Identified> {
+    /// Report a message as spam. `server_guid` is what the server called it.
+    pub async fn report_message(
+        &mut self,
+        sender: ServiceId,
+        server_guid: uuid::Uuid,
+    ) -> Result<(), ServiceError> {
+        MessagesClient::new(self.grpc.authenticated()?)
+            .report_message(ReportMessageRequest {
+                source_service_identifier: Some(sender.into()),
+                message_guid: server_guid.into_bytes().to_vec(),
+                // Optional, and `Metadata` doesn't have the envelope's.
+                report_spam_token: Vec::new(),
+            })
+            .await?;
+        Ok(())
     }
 }
 
