@@ -114,6 +114,26 @@ pub enum ServiceError {
     #[error("not a member of the group")]
     NotAGroupMember,
 
+    #[error("not allowed to change the group this way")]
+    GroupChangeForbidden,
+
+    #[error("someone else changed the group first")]
+    GroupChangeConflict,
+
+    /// The change doesn't fit the group, or a profile key credential in it is
+    /// out of date.
+    #[error("the server found the group change invalid")]
+    GroupChangeRejected,
+
+    #[error("the group was ended")]
+    GroupEnded,
+
+    #[error("banned from the group")]
+    BannedFromGroup,
+
+    #[error("the group link was turned off or reset")]
+    GroupLinkRevoked,
+
     #[error(transparent)]
     ZkGroupDeserializationFailure(#[from] ZkGroupDeserializationFailure),
 

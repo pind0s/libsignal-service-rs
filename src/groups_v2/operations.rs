@@ -1,6 +1,5 @@
 use std::convert::TryInto;
 
-use base64::prelude::*;
 use bytes::Bytes;
 use libsignal_protocol::{Aci, Pni, ServiceId};
 use prost::Message;
@@ -10,7 +9,7 @@ use zkgroup::{
         AnyProfileKeyCredentialPresentation, ExpiringProfileKeyCredential,
         ProfileKey,
     },
-    ServerPublicParams,
+    NotarySignatureBytes, ServerPublicParams,
 };
 
 use crate::{
@@ -19,14 +18,13 @@ use crate::{
         self, group_attribute_blob, GroupAttributeBlob,
         Member as EncryptedMember,
     },
-    utils::BASE64_RELAXED,
 };
 
 use super::{
     model::{
         AccessControl, AccessRequired, BannedMember, GroupJoinInfo,
         GroupMemberCandidate, Member, PendingMember, PromotedMember,
-        RequestingMember,
+        RequestingMember, SUPPORTED_CHANGE_EPOCH,
     },
     Group, GroupChange, GroupChanges,
 };
@@ -53,6 +51,14 @@ pub enum GroupDecodingError {
     NotAci,
     #[error("wrong service ID type: should be PNI")]
     NotPni,
+    #[error("the group change isn't signed by the server")]
+    InvalidServerSignature,
+    #[error("the group change is for another group")]
+    WrongGroup,
+    #[error("the group change is of a newer kind: epoch {0}")]
+    NewerChangeEpoch(u32),
+    #[error("the group change is about someone not in the group")]
+    UnknownMember,
 }
 
 impl From<zkgroup::ZkGroupDeserializationFailure> for GroupDecodingError {
@@ -274,6 +280,17 @@ impl GroupOperations {
         String::from_utf8(bytes).map_err(|_| GroupDecodingError::WrongBlob)
     }
 
+    fn encrypt_bytes<R: rand::Rng + rand::CryptoRng>(
+        &self,
+        bytes: &[u8],
+        rng: &mut R,
+    ) -> Vec<u8> {
+        let mut randomness = [0u8; 32];
+        rng.fill_bytes(&mut randomness);
+        self.group_secret_params
+            .encrypt_blob_with_padding(randomness, bytes, 0)
+    }
+
     /// Decrypts an optional string field, returning `None` when `bytes` is empty
     /// so absent labels don't fail the whole decode.
     fn maybe_decrypt_string(
@@ -357,12 +374,7 @@ impl GroupOperations {
         let blob = GroupAttributeBlob {
             content: Some(content),
         };
-        let buf = blob.encode_to_vec();
-
-        let mut randomness = [0u8; 32];
-        rng.fill_bytes(&mut randomness);
-        self.group_secret_params
-            .encrypt_blob_with_padding(randomness, &buf, 0)
+        self.encrypt_bytes(&blob.encode_to_vec(), rng)
     }
 
     pub fn encrypt_title<R: rand::Rng + rand::CryptoRng>(
@@ -536,19 +548,46 @@ impl GroupOperations {
         })
     }
 
+    /// For a change that came from the server itself. See
+    /// `decrypt_signed_group_change` for one from a member.
     pub fn decrypt_group_change(
         &self,
         group_change: proto::GroupChange,
     ) -> Result<GroupChanges, GroupDecodingError> {
-        // Destructuring to catch any future changes
-        let proto::GroupChange {
-            actions,
-            server_signature: _,
-            change_epoch,
-        } = group_change;
+        let actions = decode_actions(&group_change)?;
+        self.decrypt_actions(actions, group_change.change_epoch)
+    }
 
+    /// Checks that the server signed the change, and for this group.
+    pub fn decrypt_signed_group_change(
+        &self,
+        group_change: proto::GroupChange,
+        server_public_params: &ServerPublicParams,
+    ) -> Result<GroupChanges, GroupDecodingError> {
+        let signature: NotarySignatureBytes = group_change
+            .server_signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| GroupDecodingError::InvalidServerSignature)?;
+        server_public_params
+            .verify_signature(&group_change.actions, signature)
+            .map_err(|_| GroupDecodingError::InvalidServerSignature)?;
+        let actions = decode_actions(&group_change)?;
+        if actions.group_id != self.group_secret_params.get_group_identifier() {
+            return Err(GroupDecodingError::WrongGroup);
+        }
+        self.decrypt_actions(actions, group_change.change_epoch)
+    }
+
+    fn decrypt_actions(
+        &self,
+        actions: proto::group_change::Actions,
+        change_epoch: u32,
+    ) -> Result<GroupChanges, GroupDecodingError> {
+        // Destructuring to catch any future changes
         let proto::group_change::Actions {
-            group_id,
+            // Missing in the oldest entries of the server's log.
+            group_id: _,
             source_user_id,
             version,
             add_members,
@@ -576,22 +615,28 @@ impl GroupOperations {
             modify_member_labels,
             modify_member_label_access,
             terminate_group,
-        } = Message::decode(Bytes::from(actions))?;
+        } = actions;
 
-        let source_user_id = self.decrypt_aci(&source_user_id)?;
+        let editor = self.decrypt_service_id(&source_user_id)?;
 
-        let new_members =
-            add_members
-                .into_iter()
-                .filter_map(|m| m.added)
-                .map(|added| {
-                    Ok(GroupChange::NewMember(self.decrypt_member(added)?))
-                });
+        let new_members = add_members.into_iter().filter_map(|m| {
+            let added = m.added?;
+            Some(self.decrypt_member(added).map(|member| {
+                GroupChange::NewMember {
+                    member: Member {
+                        joined_at_version: version,
+                        ..member
+                    },
+                    join_from_invite_link: m.join_from_invite_link,
+                }
+            }))
+        });
 
         let delete_members = delete_members.into_iter().map(|c| {
-            Ok(GroupChange::DeleteMember(
-                self.decrypt_aci(&c.deleted_user_id)?,
-            ))
+            Ok(GroupChange::DeleteMember {
+                aci: self.decrypt_aci(&c.deleted_user_id)?,
+                delete_data: false,
+            })
         });
 
         let modify_member_roles = modify_member_roles.into_iter().map(|m| {
@@ -636,10 +681,7 @@ impl GroupOperations {
                         &m.profile_key,
                         &m.presentation,
                     )?;
-                Ok(GroupChange::PromotePendingMember {
-                    address: aci.into(),
-                    profile_key,
-                })
+                Ok(GroupChange::PromotePendingMember { aci, profile_key })
             });
 
         let modify_title = modify_title
@@ -733,9 +775,7 @@ impl GroupOperations {
 
         let modify_invite_link_password =
             modify_invite_link_password.into_iter().map(|m| {
-                Ok(GroupChange::InviteLinkPassword(
-                    BASE64_RELAXED.encode(m.invite_link_password),
-                ))
+                Ok(GroupChange::InviteLinkPassword(m.invite_link_password))
             });
 
         let modify_announcements_only = modify_announcements_only
@@ -744,7 +784,7 @@ impl GroupOperations {
 
         let modify_member_labels = modify_member_labels.into_iter().map(|m| {
             Ok(GroupChange::MemberLabel {
-                user_id: self.decrypt_service_id(&m.user_id)?,
+                aci: self.decrypt_aci(&m.user_id)?,
                 label_emoji: self.decrypt_member_label_emoji(&m.label_emoji),
                 label_string: self.decrypt_member_label_text(&m.label_string),
             })
@@ -760,41 +800,41 @@ impl GroupOperations {
         let terminate_group = terminate_group.into_iter().map(|_m| {
             // The *presence* of the field signifies termination.
             // The server clears `clear_membership` from signed changes.
-            Ok(GroupChange::TerminateGroup)
+            Ok(GroupChange::TerminateGroup { delete_data: false })
         });
 
+        // Roles after everyone who joins: the server makes new members admins
+        // if there'd be none left.
         let changes: Result<Vec<GroupChange>, GroupDecodingError> = new_members
             .chain(delete_members)
-            .chain(modify_member_roles)
-            .chain(modify_member_profile_keys)
             .chain(add_members_pending_profile_key)
             .chain(delete_members_pending_profile_key)
             .chain(promote_members_pending_profile_key)
+            .chain(promote_members_pending_pni_aci_profile_key)
+            .chain(add_members_pending_admin_approval)
+            .chain(delete_members_pending_admin_approval)
+            .chain(promote_members_pending_admin_approval)
+            .chain(modify_member_roles)
+            .chain(modify_member_labels)
+            .chain(modify_member_profile_keys)
             .chain(modify_title)
             .chain(modify_avatar)
             .chain(modify_disappearing_message_timer)
             .chain(modify_attributes_access)
             .chain(modify_description)
             .chain(modify_member_access)
-            .chain(add_members_banned)
             .chain(delete_members_banned)
-            .chain(promote_members_pending_pni_aci_profile_key)
+            .chain(add_members_banned)
             .chain(modify_add_from_invite_link_access)
-            .chain(add_members_pending_admin_approval)
-            .chain(delete_members_pending_admin_approval)
-            .chain(promote_members_pending_admin_approval)
             .chain(modify_invite_link_password)
             .chain(modify_announcements_only)
-            .chain(modify_member_labels)
             .chain(modify_member_label_access)
             .chain(terminate_group)
             .collect();
 
         Ok(GroupChanges {
-            group_id: group_id
-                .try_into()
-                .map_err(|_| GroupDecodingError::WrongBlob)?,
-            editor: source_user_id,
+            group_id: self.group_secret_params.get_group_identifier(),
+            editor,
             version,
             changes: changes?,
             change_epoch,
@@ -1026,6 +1066,160 @@ impl GroupOperations {
         )
     }
 
+    /// Accepts an invite of one's ACI.
+    pub fn build_promote_pending_member_action(
+        &self,
+        credential: &ExpiringProfileKeyCredential,
+        server_public_params: &ServerPublicParams,
+    ) -> proto::group_change::actions::PromoteMemberPendingProfileKeyAction
+    {
+        proto::group_change::actions::PromoteMemberPendingProfileKeyAction {
+            presentation: self
+                .create_member_presentation(server_public_params, credential),
+            user_id: vec![],
+            profile_key: vec![],
+        }
+    }
+
+    /// Accepts an invite of one's PNI, and joins with the ACI. The server
+    /// takes the PNI from the authorization.
+    pub fn build_promote_pending_pni_aci_member_action(
+        &self,
+        credential: &ExpiringProfileKeyCredential,
+        server_public_params: &ServerPublicParams,
+    ) -> proto::group_change::actions::PromoteMemberPendingPniAciProfileKeyAction
+    {
+        proto::group_change::actions::PromoteMemberPendingPniAciProfileKeyAction {
+            presentation: self
+                .create_member_presentation(server_public_params, credential),
+            user_id: vec![],
+            pni: vec![],
+            profile_key: vec![],
+        }
+    }
+
+    /// Only for one's own profile key.
+    pub fn build_modify_member_profile_key_action(
+        &self,
+        credential: &ExpiringProfileKeyCredential,
+        server_public_params: &ServerPublicParams,
+    ) -> proto::group_change::actions::ModifyMemberProfileKeyAction {
+        proto::group_change::actions::ModifyMemberProfileKeyAction {
+            presentation: self
+                .create_member_presentation(server_public_params, credential),
+            user_id: vec![],
+            profile_key: vec![],
+        }
+    }
+
+    /// Doesn't remove them from the group. The server refuses to ban someone
+    /// twice.
+    pub fn build_ban_member_action(
+        &self,
+        service_id: ServiceId,
+    ) -> Result<
+        proto::group_change::actions::AddMemberBannedAction,
+        GroupDecodingError,
+    > {
+        Ok(proto::group_change::actions::AddMemberBannedAction {
+            added: Some(proto::MemberBanned {
+                user_id: self.encrypt_service_id(service_id)?,
+                timestamp: 0, // Server sets
+            }),
+        })
+    }
+
+    pub fn build_unban_member_action(
+        &self,
+        service_id: ServiceId,
+    ) -> Result<
+        proto::group_change::actions::DeleteMemberBannedAction,
+        GroupDecodingError,
+    > {
+        Ok(proto::group_change::actions::DeleteMemberBannedAction {
+            deleted_user_id: self.encrypt_service_id(service_id)?,
+        })
+    }
+
+    /// An empty label clears it and its emoji. Administrators may also clear
+    /// the labels of others.
+    pub fn build_modify_member_label_action<R: rand::Rng + rand::CryptoRng>(
+        &self,
+        aci: Aci,
+        label: &str,
+        label_emoji: Option<&str>,
+        rng: &mut R,
+    ) -> Result<
+        proto::group_change::actions::ModifyMemberLabelAction,
+        GroupDecodingError,
+    > {
+        let mut action =
+            proto::group_change::actions::ModifyMemberLabelAction {
+                user_id: self.encrypt_aci(aci)?,
+                label_emoji: vec![],
+                label_string: vec![],
+            };
+        if !label.is_empty() {
+            action.label_string = self.encrypt_bytes(label.as_bytes(), rng);
+            if let Some(emoji) = label_emoji {
+                action.label_emoji = self.encrypt_bytes(emoji.as_bytes(), rng);
+            }
+        }
+        Ok(action)
+    }
+
+    /// Who may edit the title, avatar, description and timer: `Member` or
+    /// `Administrator`.
+    pub fn build_modify_attributes_access_action(
+        &self,
+        access: AccessRequired,
+    ) -> proto::group_change::actions::ModifyAttributesAccessControlAction {
+        proto::group_change::actions::ModifyAttributesAccessControlAction {
+            attributes_access: access.into(),
+        }
+    }
+
+    /// Who may add members: `Member` or `Administrator`.
+    pub fn build_modify_member_access_action(
+        &self,
+        access: AccessRequired,
+    ) -> proto::group_change::actions::ModifyMembersAccessControlAction {
+        proto::group_change::actions::ModifyMembersAccessControlAction {
+            members_access: access.into(),
+        }
+    }
+
+    /// Who may set their own label: `Member` or `Administrator`. Signal's apps
+    /// also clear the labels of those who may not have one anymore.
+    pub fn build_modify_member_label_access_action(
+        &self,
+        access: AccessRequired,
+    ) -> proto::group_change::actions::ModifyMemberLabelAccessControlAction
+    {
+        proto::group_change::actions::ModifyMemberLabelAccessControlAction {
+            member_label_access: access.into(),
+        }
+    }
+
+    /// Whether only administrators may write.
+    pub fn build_modify_announcements_only_action(
+        &self,
+        announcements_only: bool,
+    ) -> proto::group_change::actions::ModifyAnnouncementsOnlyAction {
+        proto::group_change::actions::ModifyAnnouncementsOnlyAction {
+            announcements_only,
+        }
+    }
+
+    /// Ends the group for good. `clear_membership` also makes the server forget
+    /// who is in it, invited or asking to join.
+    pub fn build_terminate_group_action(
+        &self,
+        clear_membership: bool,
+    ) -> proto::group_change::actions::TerminateGroupAction {
+        proto::group_change::actions::TerminateGroupAction { clear_membership }
+    }
+
     /// Create a presentation from a credential for adding a member to a group.
     ///
     /// This creates a ZK proof (ExpiringProfileKeyCredentialPresentation) that the
@@ -1246,12 +1440,207 @@ impl GroupOperations {
     }
 }
 
+fn decode_actions(
+    group_change: &proto::GroupChange,
+) -> Result<proto::group_change::Actions, GroupDecodingError> {
+    if group_change.change_epoch > SUPPORTED_CHANGE_EPOCH {
+        return Err(GroupDecodingError::NewerChangeEpoch(
+            group_change.change_epoch,
+        ));
+    }
+    Ok(Message::decode(group_change.actions.as_slice())?)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
-    use rand::RngCore;
-    use zkgroup::groups::GroupMasterKey;
+    use rand::Rng;
+    use zkgroup::{groups::GroupMasterKey, ServerSecretParams, Timestamp};
+
+    fn credential(
+        server: &ServerSecretParams,
+        aci: Aci,
+        profile_key: ProfileKey,
+        expiration: Timestamp,
+    ) -> ExpiringProfileKeyCredential {
+        let mut rng = rand::rng();
+        let params = server.get_public_params();
+        let context = params.create_profile_key_credential_request_context(
+            rng.random(),
+            aci,
+            profile_key,
+        );
+        let response = server
+            .issue_expiring_profile_key_credential(
+                rng.random(),
+                &context.get_request(),
+                aci,
+                profile_key.get_commitment(aci),
+                expiration,
+            )
+            .unwrap();
+        params
+            .receive_expiring_profile_key_credential(
+                &context,
+                &response,
+                expiration.sub_seconds(24 * 60 * 60),
+            )
+            .unwrap()
+    }
+
+    /// As the server hands it out.
+    fn sign(
+        server: &ServerSecretParams,
+        actions: proto::group_change::Actions,
+    ) -> proto::GroupChange {
+        let actions = actions.encode_to_vec();
+        proto::GroupChange {
+            server_signature: server
+                .sign(rand::rng().random(), &actions)
+                .to_vec(),
+            actions,
+            change_epoch: SUPPORTED_CHANGE_EPOCH,
+        }
+    }
+
+    /// Someone turning down the invite of their PNI.
+    fn declined_invite(ops: &GroupOperations) -> proto::group_change::Actions {
+        let pni = ServiceId::from(Pni::from_uuid_bytes([3; 16]));
+        proto::group_change::Actions {
+            group_id: ops.group_secret_params.get_group_identifier().to_vec(),
+            source_user_id: ops.encrypt_service_id(pni).unwrap(),
+            version: 5,
+            delete_members_pending_profile_key: vec![ops
+                .build_remove_pending_member_action(pni)
+                .unwrap()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_change_by_a_pni_decrypts() {
+        let ops = create_group_operations();
+        let server = ServerSecretParams::generate([1; 32]);
+        let changes = ops
+            .decrypt_signed_group_change(
+                sign(&server, declined_invite(&ops)),
+                &server.get_public_params(),
+            )
+            .unwrap();
+        let pni = ServiceId::from(Pni::from_uuid_bytes([3; 16]));
+        assert_eq!(changes.editor, pni);
+        assert_matches!(
+            changes.changes.as_slice(),
+            [GroupChange::DeletePendingMember(declined)] if *declined == pni
+        );
+    }
+
+    #[test]
+    fn a_forged_change_is_told_apart_from_one_for_another_group() {
+        let ops = create_group_operations();
+        let server = ServerSecretParams::generate([1; 32]);
+        let params = server.get_public_params();
+
+        let mut forged = sign(&server, declined_invite(&ops));
+        forged.actions = proto::group_change::Actions {
+            version: 6,
+            ..declined_invite(&ops)
+        }
+        .encode_to_vec();
+        assert_matches!(
+            ops.decrypt_signed_group_change(forged, &params),
+            Err(GroupDecodingError::InvalidServerSignature)
+        );
+
+        let unsigned = proto::GroupChange {
+            server_signature: vec![],
+            ..sign(&server, declined_invite(&ops))
+        };
+        assert_matches!(
+            ops.decrypt_signed_group_change(unsigned, &params),
+            Err(GroupDecodingError::InvalidServerSignature)
+        );
+
+        for group_id in [vec![9; 32], vec![]] {
+            let elsewhere = proto::group_change::Actions {
+                group_id,
+                ..declined_invite(&ops)
+            };
+            assert_matches!(
+                ops.decrypt_signed_group_change(
+                    sign(&server, elsewhere),
+                    &params
+                ),
+                Err(GroupDecodingError::WrongGroup)
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_of_a_newer_kind_is_not_half_read() {
+        let ops = create_group_operations();
+        let server = ServerSecretParams::generate([1; 32]);
+        let newer = proto::GroupChange {
+            change_epoch: SUPPORTED_CHANGE_EPOCH + 1,
+            ..sign(&server, declined_invite(&ops))
+        };
+        assert_matches!(
+            ops.decrypt_group_change(newer),
+            Err(GroupDecodingError::NewerChangeEpoch(_))
+        );
+    }
+
+    /// The server makes a new member admin if the last one leaves.
+    #[test]
+    fn a_role_given_while_accepting_an_invite_applies() {
+        let ops = create_group_operations();
+        let aci = Aci::from_uuid_bytes([4; 16]);
+        let pni = Pni::from_uuid_bytes([3; 16]);
+        let profile_key = ProfileKey::create([9; 32]);
+        let group = ops
+            .decrypt_group(proto::Group {
+                members_pending_profile_key: vec![ops
+                    .build_add_pending_member_action(
+                        pni.into(),
+                        aci,
+                        super::super::Role::Default,
+                    )
+                    .unwrap()
+                    .added
+                    .unwrap()],
+                ..Default::default()
+            })
+            .unwrap();
+        let actions = proto::group_change::Actions {
+            source_user_id: ops.encrypt_aci(aci).unwrap(),
+            version: 1,
+            promote_members_pending_pni_aci_profile_key: vec![
+                proto::group_change::actions::PromoteMemberPendingPniAciProfileKeyAction {
+                    presentation: vec![],
+                    user_id: ops.encrypt_aci(aci).unwrap(),
+                    pni: ops.encrypt_service_id(pni.into()).unwrap(),
+                    profile_key: ops
+                        .encrypt_profile_key(profile_key, aci)
+                        .unwrap(),
+                },
+            ],
+            modify_member_roles: vec![ops
+                .build_modify_member_role_action(
+                    aci,
+                    super::super::Role::Administrator,
+                )
+                .unwrap()],
+            ..Default::default()
+        };
+        let changes = ops.decrypt_actions(actions, 5).unwrap();
+        let group = group.apply(&changes).unwrap();
+        assert!(group.members_pending_profile_key.is_empty());
+        assert_eq!(group.members[0].aci, aci);
+        assert_eq!(group.members[0].role, super::super::Role::Administrator);
+    }
 
     fn create_group_operations() -> GroupOperations {
         // Create a test group master key (32 bytes)
@@ -1268,43 +1657,18 @@ mod tests {
 
     #[test]
     fn joining_from_an_invite_link_leaves_the_mark_to_the_server() {
-        use rand::Rng;
-
-        let mut rng = rand::rng();
-        let server_secret_params =
-            zkgroup::ServerSecretParams::generate(rng.random());
-        let server_public_params = server_secret_params.get_public_params();
-        let aci = Aci::from_uuid_bytes([7; 16]);
-        let profile_key = zkgroup::profiles::ProfileKey::create([9; 32]);
-        let context = server_public_params
-            .create_profile_key_credential_request_context(
-                rng.random(),
-                aci,
-                profile_key,
-            );
-        let expiration =
-            zkgroup::Timestamp::from_epoch_seconds(17 * 24 * 60 * 60);
-        let response = server_secret_params
-            .issue_expiring_profile_key_credential(
-                rng.random(),
-                &context.get_request(),
-                aci,
-                profile_key.get_commitment(aci),
-                expiration,
-            )
-            .unwrap();
-        let credential = server_public_params
-            .receive_expiring_profile_key_credential(
-                &context,
-                &response,
-                expiration.sub_seconds(24 * 60 * 60),
-            )
-            .unwrap();
+        let server = ServerSecretParams::generate([1; 32]);
+        let credential = credential(
+            &server,
+            Aci::from_uuid_bytes([7; 16]),
+            ProfileKey::create([9; 32]),
+            Timestamp::from_epoch_seconds(17 * 24 * 60 * 60),
+        );
 
         let action = create_group_operations()
             .build_join_from_invite_link_action(
                 &credential,
-                &server_public_params,
+                &server.get_public_params(),
             );
 
         assert!(!action.join_from_invite_link);
@@ -1341,18 +1705,25 @@ mod tests {
         let mut rng = rand::rng();
 
         let label = "Whisperfish / rubdos";
-        let mut randomness = [0u8; 32];
-        rng.fill_bytes(&mut randomness);
-        let encrypted = ops.group_secret_params.encrypt_blob_with_padding(
-            randomness,
-            label.as_bytes(),
-            0,
-        );
+        let aci = Aci::from_uuid_bytes([4; 16]);
+        let action = ops
+            .build_modify_member_label_action(aci, label, Some("🐟"), &mut rng)
+            .unwrap();
 
         assert_eq!(
-            ops.decrypt_member_label_text(&encrypted),
-            Some(label.to_string())
+            ops.decrypt_member_label_text(&action.label_string).unwrap(),
+            label
         );
+        assert_eq!(
+            ops.decrypt_member_label_emoji(&action.label_emoji).unwrap(),
+            "🐟"
+        );
+
+        let cleared = ops
+            .build_modify_member_label_action(aci, "", Some("🐟"), &mut rng)
+            .unwrap();
+        assert!(cleared.label_string.is_empty());
+        assert!(cleared.label_emoji.is_empty());
     }
 
     #[test]

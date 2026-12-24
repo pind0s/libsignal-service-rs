@@ -3,7 +3,10 @@ use std::{collections::HashMap, convert::TryInto};
 use crate::{
     configuration::Endpoint,
     groups_v2::{
-        model::{Group, GroupChanges, GroupJoinInfo},
+        model::{
+            Group, GroupChange, GroupChanges, GroupJoinInfo, GroupLogEntry,
+            GroupLogPage, SignedGroupChange,
+        },
         operations::{GroupDecodingError, GroupOperations},
         GroupInviteLink,
     },
@@ -18,6 +21,7 @@ use crate::{
 use base64::prelude::*;
 use bytes::Bytes;
 use chrono::{Days, NaiveDate, NaiveTime, Utc};
+use prost::Message;
 use rand::{CryptoRng, Rng};
 use reqwest::Method;
 use serde::Deserialize;
@@ -265,35 +269,40 @@ impl<C: CredentialsCache> GroupsManager<C> {
         csprng: &mut R,
         master_key_bytes: &[u8],
         group: crate::proto::Group,
-    ) -> Result<crate::proto::GroupResponse, ServiceError> {
+    ) -> Result<Group, ServiceError> {
         let group_secret_params = secret_params(master_key_bytes)?;
         let authorization = self
             .get_authorization_for_today(csprng, group_secret_params)
             .await?;
-        self.identified_push_service
+        let group = self
+            .identified_push_service
             .put_group(authorization, group)
-            .await
+            .await?
+            .group
+            .ok_or(ServiceError::GroupsV2Error)?;
+        Ok(GroupOperations::new(group_secret_params).decrypt_group(group)?)
     }
 
-    /// Returns the server-signed change, to send on to the members.
+    /// The `version` of the actions is the group's plus one. If someone else
+    /// got there first, this fails with `ServiceError::GroupChangeConflict`.
     pub async fn modify_group<R: Rng + CryptoRng>(
         &mut self,
         csprng: &mut R,
         master_key_bytes: &[u8],
         actions: crate::proto::group_change::Actions,
-    ) -> Result<crate::proto::GroupChange, ServiceError> {
+    ) -> Result<SignedGroupChange, ServiceError> {
         self.patch_group(csprng, master_key_bytes, actions, None)
             .await
     }
 
     /// For a non-member: joining or asking to join through the link, or
-    /// withdrawing that request. Returns the server-signed change.
+    /// withdrawing that request.
     pub async fn modify_group_from_invite_link<R: Rng + CryptoRng>(
         &mut self,
         csprng: &mut R,
         link: &GroupInviteLink,
         actions: crate::proto::group_change::Actions,
-    ) -> Result<crate::proto::GroupChange, ServiceError> {
+    ) -> Result<SignedGroupChange, ServiceError> {
         self.patch_group(
             csprng,
             &link.master_key,
@@ -309,19 +318,77 @@ impl<C: CredentialsCache> GroupsManager<C> {
         master_key_bytes: &[u8],
         actions: crate::proto::group_change::Actions,
         invite_link_password: Option<&[u8]>,
-    ) -> Result<crate::proto::GroupChange, ServiceError> {
+    ) -> Result<SignedGroupChange, ServiceError> {
         let group_secret_params = secret_params(master_key_bytes)?;
         let authorization = self
             .get_authorization_for_today(csprng, group_secret_params)
             .await?;
-        self.identified_push_service
+        let change = self
+            .identified_push_service
             .patch_group(authorization, actions, invite_link_password)
             .await?
             .group_change
-            .ok_or(ServiceError::GroupsV2Error)
+            .ok_or(ServiceError::GroupsV2Error)?;
+        Ok(SignedGroupChange {
+            signed: change.encode_to_vec(),
+            changes: GroupOperations::new(group_secret_params)
+                .decrypt_group_change(change)?,
+        })
     }
 
-    /// What the link's holder may see of the group before joining.
+    /// The group's changes from `from_revision` on, a page at a time. The last
+    /// entry of each page has the group's state, and with `with_first_state` the
+    /// first one too.
+    ///
+    /// Fails with `ServiceError::NotAGroupMember` for those who are only
+    /// invited, and for revisions from before we joined. See
+    /// `joined_at_revision`.
+    pub async fn group_log<R: Rng + CryptoRng>(
+        &mut self,
+        csprng: &mut R,
+        master_key_bytes: &[u8],
+        from_revision: u32,
+        with_first_state: bool,
+    ) -> Result<GroupLogPage, ServiceError> {
+        let group_secret_params = secret_params(master_key_bytes)?;
+        let authorization = self
+            .get_authorization_for_today(csprng, group_secret_params)
+            .await?;
+        let (log, next_revision) = self
+            .identified_push_service
+            .get_group_log(authorization, from_revision, with_first_state)
+            .await?;
+        let entries = decrypt_log(
+            &GroupOperations::new(group_secret_params),
+            log.group_changes,
+        )?;
+        Ok(GroupLogPage {
+            entries,
+            next_revision,
+        })
+    }
+
+    /// The revision that last made us a member.
+    pub async fn joined_at_revision<R: Rng + CryptoRng>(
+        &mut self,
+        csprng: &mut R,
+        master_key_bytes: &[u8],
+    ) -> Result<u32, ServiceError> {
+        let authorization = self
+            .get_authorization_for_today(
+                csprng,
+                secret_params(master_key_bytes)?,
+            )
+            .await?;
+        let member = self
+            .identified_push_service
+            .get_group_joined_at_version(authorization)
+            .await?;
+        Ok(member.joined_at_version)
+    }
+
+    /// What the link's holder may see of the group before joining. Whoever has
+    /// asked to join may leave the password empty.
     pub async fn group_join_info<R: Rng + CryptoRng>(
         &mut self,
         csprng: &mut R,
@@ -379,10 +446,13 @@ impl<C: CredentialsCache> GroupsManager<C> {
         Ok(GroupOperations::new(group_secret_params).decrypt_avatar(&avatar))
     }
 
+    /// What a member's message says they changed, once it's sure that the
+    /// server accepted it for this group.
     pub fn decrypt_group_context(
         &self,
         group_context: GroupContextV2,
     ) -> Result<Option<GroupChanges>, GroupDecodingError> {
+        let delete_data = group_context.delete_data;
         match (group_context.master_key, group_context.group_change) {
             (Some(master_key), Some(group_change)) => {
                 let master_key_bytes: [u8; 32] = master_key
@@ -392,14 +462,66 @@ impl<C: CredentialsCache> GroupsManager<C> {
                 let group_secret_params =
                     GroupSecretParams::derive_from_master_key(group_master_key);
                 let encrypted_group_change =
-                    prost::Message::decode(Bytes::from(group_change))?;
-                let group_change = GroupOperations::new(group_secret_params)
-                    .decrypt_group_change(encrypted_group_change)?;
+                    Message::decode(Bytes::from(group_change))?;
+                let mut group_change =
+                    GroupOperations::new(group_secret_params)
+                        .decrypt_signed_group_change(
+                            encrypted_group_change,
+                            &self.server_public_params,
+                        )?;
+                if let Some(delete_data) = delete_data {
+                    mark_deleted_data(&mut group_change, &delete_data);
+                }
                 Ok(Some(group_change))
             },
             _ => Ok(None),
         }
     }
+}
+
+fn mark_deleted_data(
+    changes: &mut GroupChanges,
+    deleted: &crate::proto::group_context_v2::DeleteData,
+) {
+    for change in &mut changes.changes {
+        match change {
+            GroupChange::DeleteMember { aci, delete_data } => {
+                let aci = uuid::Uuid::from(*aci);
+                *delete_data = deleted
+                    .member_acis
+                    .iter()
+                    .any(|member| member.as_slice() == aci.as_bytes());
+            },
+            GroupChange::TerminateGroup { delete_data } => {
+                *delete_data = deleted.terminate();
+            },
+            _ => {},
+        }
+    }
+}
+
+fn decrypt_log(
+    operations: &GroupOperations,
+    log: Vec<crate::proto::group_changes::GroupChangeState>,
+) -> Result<Vec<GroupLogEntry>, GroupDecodingError> {
+    log.into_iter()
+        .map(|entry| {
+            let change = entry
+                .group_change
+                .map(|change| operations.decrypt_group_change(change))
+                .transpose();
+            let change = match change {
+                // The server adds the state to these.
+                Err(GroupDecodingError::NewerChangeEpoch(_)) => None,
+                change => change?,
+            };
+            let state = entry
+                .group_state
+                .map(|state| operations.decrypt_group(state))
+                .transpose()?;
+            Ok(GroupLogEntry { change, state })
+        })
+        .collect()
 }
 
 fn secret_params(
@@ -440,4 +562,93 @@ fn current_days_seconds() -> (u64, u64) {
     let today_plus_7_days = today + Days::new(7);
 
     (days_seconds(today), days_seconds(today_plus_7_days))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use libsignal_protocol::Aci;
+
+    use super::*;
+    use crate::proto::{
+        group_change::{actions, Actions},
+        group_changes::GroupChangeState,
+        group_context_v2::DeleteData,
+    };
+
+    #[test]
+    fn a_message_says_whose_data_goes_with_them() {
+        let removal = |id| GroupChange::DeleteMember {
+            aci: Aci::from_uuid_bytes([id; 16]),
+            delete_data: false,
+        };
+        let mut changes = GroupChanges {
+            group_id: [0; 32],
+            editor: Aci::from_uuid_bytes([1; 16]).into(),
+            version: 1,
+            changes: vec![removal(2), removal(3)],
+            change_epoch: 0,
+        };
+        let deleted = DeleteData {
+            member_acis: vec![vec![2; 16]],
+            terminate: None,
+        };
+        mark_deleted_data(&mut changes, &deleted);
+        assert_matches!(
+            changes.changes.as_slice(),
+            [
+                GroupChange::DeleteMember {
+                    delete_data: true,
+                    ..
+                },
+                GroupChange::DeleteMember {
+                    delete_data: false,
+                    ..
+                },
+            ]
+        );
+    }
+
+    /// The first entry has no group ID, and one of a newer kind only its state.
+    #[test]
+    fn the_whole_log_decrypts() {
+        let operations = GroupOperations::new(secret_params(&[2; 32]).unwrap());
+        let admin = operations
+            .build_remove_member_action(Aci::from_uuid_bytes([1; 16]))
+            .unwrap()
+            .deleted_user_id;
+        let change = |version, change_epoch| crate::proto::GroupChange {
+            actions: Actions {
+                source_user_id: admin.clone(),
+                version,
+                modify_announcements_only: Some(
+                    actions::ModifyAnnouncementsOnlyAction {
+                        announcements_only: true,
+                    },
+                ),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            server_signature: vec![],
+            change_epoch,
+        };
+        let log = vec![
+            GroupChangeState {
+                group_change: Some(change(0, 0)),
+                group_state: None,
+            },
+            GroupChangeState {
+                group_change: Some(change(1, u32::MAX)),
+                group_state: Some(crate::proto::Group {
+                    version: 1,
+                    ..Default::default()
+                }),
+            },
+        ];
+        let entries = decrypt_log(&operations, log).unwrap();
+        assert_eq!(entries[0].change.as_ref().unwrap().version, 0);
+        assert!(entries[1].change.is_none());
+        assert_eq!(entries[1].state.as_ref().unwrap().version, 1);
+    }
 }

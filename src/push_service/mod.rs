@@ -3,6 +3,7 @@ use std::{sync::LazyLock, time::Duration};
 
 use crate::{
     configuration::{Endpoint, ServiceCredentials, SignalServers},
+    groups_v2::SUPPORTED_CHANGE_EPOCH,
     grpc::GrpcChannels,
     prelude::ServiceConfiguration,
     websocket::{SignalWebSocket, WebSocketType},
@@ -10,7 +11,7 @@ use crate::{
 
 use libsignal_core::DeviceId;
 use protobuf::ProtobufResponseExt;
-use reqwest::{Method, RequestBuilder};
+use reqwest::{Method, RequestBuilder, StatusCode};
 use reqwest_websocket::Upgrade;
 use serde::{Deserialize, Serialize};
 use tracing::{debug_span, Instrument};
@@ -29,6 +30,7 @@ pub(crate) mod response;
 pub use account::*;
 pub use cdn::*;
 pub use error::*;
+use response::group_link_refused;
 pub(crate) use response::{error_mapper, SignalServiceResponse};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -75,6 +77,30 @@ error_mapper! {
     get_group_errors:
         // 403: neither a member nor invited
         FORBIDDEN => NotAGroupMember,
+}
+
+// (PUT and PATCH /v2/groups/, GET /v1/groups/avatar/form)
+error_mapper! {
+    group_change_errors:
+        BAD_REQUEST => GroupChangeRejected,
+        FORBIDDEN => GroupChangeForbidden,
+        // 409: the version isn't the next one
+        CONFLICT => GroupChangeConflict,
+        LOCKED => GroupEnded,
+}
+
+// (GET /v1/groups/join/)
+error_mapper! {
+    group_link_errors:
+        FORBIDDEN => fn group_link_refused,
+        LOCKED => GroupEnded,
+}
+
+/// From the `Content-Range` of a part of a group's log, as in `versions 0-63/80`.
+fn next_log_revision(range: &str) -> Option<u32> {
+    let (_first, rest) = range.strip_prefix("versions ")?.split_once('-')?;
+    let (last, _newest) = rest.split_once('/')?;
+    last.parse::<u32>().ok()?.checked_add(1)
 }
 
 #[derive(Clone)]
@@ -261,7 +287,7 @@ impl PushService {
         .map_err(|_| ServiceError::GroupsV2Error)?
         .send()
         .await?
-        .service_error_for_status()
+        .service_error_for_status_with(group_change_errors)
         .await?
         .protobuf()
         .await
@@ -292,7 +318,7 @@ impl PushService {
         .map_err(|_| ServiceError::GroupsV2Error)?
         .send()
         .await?
-        .service_error_for_status()
+        .service_error_for_status_with(group_change_errors)
         .await?
         .protobuf()
         .await
@@ -305,6 +331,63 @@ impl PushService {
         self.request(
             Method::GET,
             Endpoint::storage("/v1/groups/"),
+            HttpAuthOverride::Identified(credentials),
+        )?
+        .send()
+        .await?
+        .service_error_for_status_with(get_group_errors)
+        .await?
+        .protobuf()
+        .await
+    }
+
+    /// Also returns where the next page starts, unless this is the last one.
+    pub(crate) async fn get_group_log(
+        &mut self,
+        credentials: HttpAuth,
+        from_revision: u32,
+        include_first_state: bool,
+    ) -> Result<(crate::proto::GroupChanges, Option<u32>), ServiceError> {
+        let response = self
+            .request(
+                Method::GET,
+                Endpoint::storage(format!(
+                    "/v2/groups/logs/{from_revision}\
+                     ?includeFirstState={include_first_state}\
+                     &includeLastState=true\
+                     &maxSupportedChangeEpoch={SUPPORTED_CHANGE_EPOCH}"
+                )),
+                HttpAuthOverride::Identified(credentials),
+            )?
+            // The server insists on it.
+            .header("Cached-Send-Endorsements", "0")
+            .send()
+            .await?
+            .service_error_for_status_with(get_group_errors)
+            .await?;
+        let next_revision = if response.status() == StatusCode::PARTIAL_CONTENT
+        {
+            let next = response
+                .header("content-range")
+                .and_then(next_log_revision)
+                .ok_or(ServiceError::InvalidFrame {
+                    reason: "part of a group log without its range",
+                })?;
+            Some(next)
+        } else {
+            None
+        };
+        Ok((response.protobuf().await?, next_revision))
+    }
+
+    /// Only `joined_at_version` is set in the answer.
+    pub(crate) async fn get_group_joined_at_version(
+        &mut self,
+        credentials: HttpAuth,
+    ) -> Result<crate::proto::Member, ServiceError> {
+        self.request(
+            Method::GET,
+            Endpoint::storage("/v2/groups/joined_at_version"),
             HttpAuthOverride::Identified(credentials),
         )?
         .send()
@@ -330,7 +413,7 @@ impl PushService {
         )?
         .send()
         .await?
-        .service_error_for_status()
+        .service_error_for_status_with(group_link_errors)
         .await?
         .protobuf()
         .await
@@ -347,7 +430,7 @@ impl PushService {
         )?
         .send()
         .await?
-        .service_error_for_status()
+        .service_error_for_status_with(group_change_errors)
         .await?
         .protobuf()
         .await
@@ -486,5 +569,29 @@ mod tests {
         };
         assert_matches!(decoded(403).await, Err(ServiceError::NotAGroupMember));
         assert_matches!(decoded(401).await, Err(ServiceError::Unauthorized));
+    }
+
+    #[tokio::test]
+    async fn a_ban_is_told_apart_from_a_revoked_link() {
+        let decoded = async |headers| {
+            let answer = WebSocketResponseMessage {
+                status: Some(403),
+                headers,
+                ..Default::default()
+            };
+            answer
+                .service_error_for_status_with(group_link_errors)
+                .await
+                .unwrap_err()
+        };
+        let banned = vec!["X-Signal-Forbidden-Reason: banned".to_owned()];
+        assert_matches!(decoded(banned).await, ServiceError::BannedFromGroup);
+        assert_matches!(decoded(vec![]).await, ServiceError::GroupLinkRevoked);
+    }
+
+    #[test]
+    fn the_next_page_of_a_group_log_follows_the_last_revision() {
+        assert_eq!(next_log_revision("versions 0-63/80"), Some(64));
+        assert_eq!(next_log_revision("bytes 0-63/80"), None);
     }
 }

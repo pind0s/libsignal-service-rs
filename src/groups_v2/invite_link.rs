@@ -13,6 +13,14 @@ pub struct GroupInviteLink {
     pub password: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GroupInviteLinkError {
+    #[error("not a group link")]
+    Invalid,
+    #[error("a group link of a newer version")]
+    NewerVersion,
+}
+
 impl GroupInviteLink {
     pub const PREFIX: &'static str = "https://signal.group/#";
 
@@ -26,18 +34,26 @@ impl GroupInviteLink {
     }
 
     /// Accepts the `https://` and `sgnl://` forms.
-    pub fn parse(url: &str) -> Option<Self> {
+    pub fn parse(url: &str) -> Result<Self, GroupInviteLinkError> {
+        use GroupInviteLinkError::{Invalid, NewerVersion};
         let url = url.trim();
         let encoded = url
             .strip_prefix(Self::PREFIX)
-            .or_else(|| url.strip_prefix("sgnl://signal.group/#"))?
+            .or_else(|| url.strip_prefix("sgnl://signal.group/#"))
+            .ok_or(Invalid)?
             .trim_end_matches('=');
-        let bytes = BASE64_URL_SAFE_NO_PAD.decode(encoded).ok()?;
-        let link = proto::GroupInviteLink::decode(bytes.as_slice()).ok()?;
+        let bytes = BASE64_URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| Invalid)?;
+        let link = proto::GroupInviteLink::decode(bytes.as_slice())
+            .map_err(|_| Invalid)?;
         let proto::group_invite_link::Contents::ContentsV1(contents) =
-            link.contents?;
-        Some(Self {
-            master_key: contents.group_master_key.try_into().ok()?,
+            link.contents.ok_or(NewerVersion)?;
+        Ok(Self {
+            master_key: contents
+                .group_master_key
+                .try_into()
+                .map_err(|_| Invalid)?,
             password: contents.invite_link_password,
         })
     }
@@ -71,10 +87,23 @@ mod tests {
         };
         let url = link.to_url();
         assert!(url.starts_with("https://signal.group/#"));
-        assert_eq!(GroupInviteLink::parse(&url), Some(link.clone()));
+        assert_eq!(GroupInviteLink::parse(&url), Ok(link.clone()));
         let sgnl = url.replacen("https://", "sgnl://", 1);
-        assert_eq!(GroupInviteLink::parse(&sgnl), Some(link));
-        assert_eq!(GroupInviteLink::parse("https://signal.org/#abc"), None);
-        assert_eq!(GroupInviteLink::parse("https://signal.group/#!!"), None);
+        assert_eq!(GroupInviteLink::parse(&sgnl), Ok(link));
+    }
+
+    #[test]
+    fn an_invalid_link_is_told_apart_from_a_newer_one() {
+        for url in ["https://signal.org/#abc", "https://signal.group/#!!"] {
+            assert_eq!(
+                GroupInviteLink::parse(url),
+                Err(GroupInviteLinkError::Invalid)
+            );
+        }
+        // An empty message as field 2, where the next version may go.
+        assert_eq!(
+            GroupInviteLink::parse("https://signal.group/#EgA"),
+            Err(GroupInviteLinkError::NewerVersion)
+        );
     }
 }

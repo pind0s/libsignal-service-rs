@@ -68,7 +68,8 @@ where
         StatusCode::OK
         | StatusCode::CREATED
         | StatusCode::ACCEPTED
-        | StatusCode::NO_CONTENT => Ok(response),
+        | StatusCode::NO_CONTENT
+        | StatusCode::PARTIAL_CONTENT => Ok(response),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             Err(ServiceError::Unauthorized)
         },
@@ -182,6 +183,17 @@ where
             max: error.max,
         },
         Err(error) => error,
+    }
+}
+
+/// The server only gives a reason to those who are banned.
+pub(crate) async fn group_link_refused<R>(response: R) -> ServiceError
+where
+    R: SignalServiceResponse,
+{
+    match response.header("x-signal-forbidden-reason") {
+        Some(_) => ServiceError::BannedFromGroup,
+        None => ServiceError::GroupLinkRevoked,
     }
 }
 

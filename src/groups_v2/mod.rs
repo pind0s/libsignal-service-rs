@@ -5,14 +5,16 @@ mod model;
 mod operations;
 pub mod utils;
 
-pub use invite_link::GroupInviteLink;
+pub use invite_link::{GroupInviteLink, GroupInviteLinkError};
 pub use manager::{
     decrypt_group, CredentialsCache, CredentialsCacheError, GroupsManager,
     InMemoryCredentialsCache,
 };
+pub(crate) use model::SUPPORTED_CHANGE_EPOCH;
 pub use model::{
-    AccessControl, AccessRequired, Group, GroupChange, GroupChanges,
-    GroupJoinInfo, GroupMemberCandidate, Member, PendingMember,
-    RequestingMember, Role, Timer,
+    AccessControl, AccessRequired, BannedMember, Group, GroupChange,
+    GroupChanges, GroupJoinInfo, GroupLogEntry, GroupLogPage,
+    GroupMemberCandidate, Member, PendingMember, PromotedMember,
+    RequestingMember, Role, SignedGroupChange, Timer,
 };
 pub use operations::{GroupDecodingError, GroupOperations};
