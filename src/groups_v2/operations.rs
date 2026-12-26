@@ -500,8 +500,8 @@ impl GroupOperations {
 
         let members_pending_profile_key = members_pending_profile_key
             .into_iter()
-            .map(|m| self.decrypt_pending_member(m))
-            .collect::<Result<_, _>>()?;
+            .filter_map(|m| readable(self.decrypt_pending_member(m)))
+            .collect();
 
         let members_pending_admin_approval = members_pending_admin_approval
             .into_iter()
@@ -510,8 +510,8 @@ impl GroupOperations {
 
         let members_banned = members_banned
             .into_iter()
-            .map(|m| self.decrypt_banned_member(m))
-            .collect::<Result<_, _>>()?;
+            .filter_map(|m| readable(self.decrypt_banned_member(m)))
+            .collect();
 
         let access_control =
             access_control.map(TryInto::try_into).transpose()?;
@@ -659,19 +659,16 @@ impl GroupOperations {
 
         let add_members_pending_profile_key = add_members_pending_profile_key
             .into_iter()
-            .filter_map(|m| m.added)
-            .map(|added| {
-                Ok(GroupChange::NewPendingMember(
-                    self.decrypt_pending_member(added)?,
-                ))
-            });
+            .filter_map(|m| readable(self.decrypt_pending_member(m.added?)))
+            .map(|invited| Ok(GroupChange::NewPendingMember(invited)));
 
         let delete_members_pending_profile_key =
-            delete_members_pending_profile_key.into_iter().map(|m| {
-                Ok(GroupChange::DeletePendingMember(
-                    self.decrypt_service_id(&m.deleted_user_id)?,
-                ))
-            });
+            delete_members_pending_profile_key
+                .into_iter()
+                .filter_map(|m| {
+                    readable(self.decrypt_service_id(&m.deleted_user_id))
+                })
+                .map(|invited| Ok(GroupChange::DeletePendingMember(invited)));
 
         let promote_members_pending_profile_key =
             promote_members_pending_profile_key.into_iter().map(|m| {
@@ -718,17 +715,15 @@ impl GroupOperations {
 
         let add_members_banned = add_members_banned
             .into_iter()
-            .filter_map(|m| m.added)
-            .map(|m| {
-                Ok(GroupChange::AddBannedMember(self.decrypt_banned_member(m)?))
-            });
+            .filter_map(|m| readable(self.decrypt_banned_member(m.added?)))
+            .map(|banned| Ok(GroupChange::AddBannedMember(banned)));
 
-        let delete_members_banned =
-            delete_members_banned.into_iter().map(|m| {
-                Ok(GroupChange::DeleteBannedMember(
-                    self.decrypt_service_id(&m.deleted_user_id)?,
-                ))
-            });
+        let delete_members_banned = delete_members_banned
+            .into_iter()
+            .filter_map(|m| {
+                readable(self.decrypt_service_id(&m.deleted_user_id))
+            })
+            .map(|banned| Ok(GroupChange::DeleteBannedMember(banned)));
 
         let promote_members_pending_pni_aci_profile_key =
             promote_members_pending_pni_aci_profile_key
@@ -1440,6 +1435,13 @@ impl GroupOperations {
     }
 }
 
+/// The server can't check who is invited or banned, so a broken one mustn't lose the group.
+fn readable<T>(outsider: Result<T, GroupDecodingError>) -> Option<T> {
+    outsider
+        .inspect_err(|e| tracing::warn!("dropped a broken outsider: {e}"))
+        .ok()
+}
+
 fn decode_actions(
     group_change: &proto::GroupChange,
 ) -> Result<proto::group_change::Actions, GroupDecodingError> {
@@ -1590,6 +1592,87 @@ mod tests {
         assert_matches!(
             ops.decrypt_group_change(newer),
             Err(GroupDecodingError::NewerChangeEpoch(_))
+        );
+    }
+
+    /// Whoever may invite can add someone that only another group can decrypt.
+    #[test]
+    fn broken_invites_and_bans_are_left_out() {
+        let ops = create_group_operations();
+        let other =
+            GroupOperations::new(GroupSecretParams::derive_from_master_key(
+                GroupMasterKey::new([9; 32]),
+            ));
+        let admin = Aci::from_uuid_bytes([1; 16]);
+        let [invited, banned] =
+            [2, 3].map(|n| ServiceId::from(Aci::from_uuid_bytes([n; 16])));
+        let invite = |key: &GroupOperations| proto::MemberPendingProfileKey {
+            member: Some(EncryptedMember {
+                user_id: key.encrypt_service_id(invited).unwrap(),
+                role: proto::member::Role::Default.into(),
+                ..Default::default()
+            }),
+            added_by_user_id: ops.encrypt_aci(admin).unwrap(),
+            ..Default::default()
+        };
+        let ban = |key: &GroupOperations| proto::MemberBanned {
+            user_id: key.encrypt_service_id(banned).unwrap(),
+            ..Default::default()
+        };
+        assert!(ops.decrypt_pending_member(invite(&other)).is_err());
+
+        let group = ops
+            .decrypt_group(proto::Group {
+                members_pending_profile_key: vec![invite(&other), invite(&ops)],
+                members_banned: vec![ban(&other), ban(&ops)],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(group.members_pending_profile_key.len(), 1);
+        assert_eq!(group.members_pending_profile_key[0].address, invited);
+        assert_eq!(group.members_banned.len(), 1);
+        assert_eq!(group.members_banned[0].user_id, banned);
+
+        use proto::group_change::actions::*;
+        let deleted =
+            |key: &GroupOperations, id| key.encrypt_service_id(id).unwrap();
+        let keys = [&other, &ops];
+        let actions = proto::group_change::Actions {
+            source_user_id: ops.encrypt_aci(admin).unwrap(),
+            add_members_pending_profile_key: keys
+                .map(|key| AddMemberPendingProfileKeyAction {
+                    added: Some(invite(key)),
+                })
+                .into(),
+            delete_members_pending_profile_key: keys
+                .map(|key| DeleteMemberPendingProfileKeyAction {
+                    deleted_user_id: deleted(key, invited),
+                })
+                .into(),
+            add_members_banned: keys
+                .map(|key| AddMemberBannedAction {
+                    added: Some(ban(key)),
+                })
+                .into(),
+            delete_members_banned: keys
+                .map(|key| DeleteMemberBannedAction {
+                    deleted_user_id: deleted(key, banned),
+                })
+                .into(),
+            ..Default::default()
+        };
+        let changes = ops.decrypt_actions(actions, 0).unwrap().changes;
+        assert_matches!(
+            changes.as_slice(),
+            [
+                GroupChange::NewPendingMember(added),
+                GroupChange::DeletePendingMember(removed),
+                GroupChange::DeleteBannedMember(unbanned),
+                GroupChange::AddBannedMember(newly_banned),
+            ] if added.address == invited
+                && *removed == invited
+                && *unbanned == banned
+                && newly_banned.user_id == banned
         );
     }
 
