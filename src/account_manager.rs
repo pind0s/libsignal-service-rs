@@ -12,6 +12,7 @@ use libsignal_protocol::{
     Aci, GenericSignedPreKey, IdentityKey, IdentityKeyPair, IdentityKeyStore,
     KeyPair, PrivateKey, PublicKey, ServiceIdKind, SignalProtocolError,
 };
+use libsignal_provisioning::encrypt_provision_message;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,12 +25,8 @@ use crate::pre_keys::{
 };
 use crate::profile_cipher::{ProfileCipher, ProfileCipherError};
 use crate::profile_name::ProfileName;
-use crate::proto::{
-    DeviceName, ProvisionEnvelope, ProvisionMessage, ProvisioningVersion,
-};
-use crate::provisioning::{
-    ProvisioningCipher, ProvisioningError, ProvisioningSecrets,
-};
+use crate::proto::{DeviceName, ProvisionMessage, ProvisioningVersion};
+use crate::provisioning::{ProvisioningError, ProvisioningSecrets};
 use crate::push_service::response::{
     device_limit_reached, error_mapper, SignalServiceResponse,
 };
@@ -367,14 +364,12 @@ impl AccountManager {
     async fn send_provisioning_message(
         &mut self,
         destination: &str,
-        env: ProvisionEnvelope,
+        envelope: &[u8],
     ) -> Result<(), ServiceError> {
         #[derive(serde::Serialize)]
         struct ProvisioningMessage {
             body: String,
         }
-
-        let body = env.encode_to_vec();
 
         self.service
             .request(
@@ -383,7 +378,7 @@ impl AccountManager {
                 HttpAuthOverride::NoOverride,
             )?
             .json(&ProvisioningMessage {
-                body: BASE64_RELAXED.encode(body),
+                body: BASE64_RELAXED.encode(envelope),
             })
             .send()
             .await?
@@ -432,8 +427,9 @@ impl AccountManager {
         let pub_key = BASE64_RELAXED
             .decode(&**pub_key)
             .map_err(|e| ProvisioningError::InvalidPublicKey(e.into()))?;
-        let pub_key = PublicKey::deserialize(&pub_key)
-            .map_err(|e| ProvisioningError::InvalidPublicKey(e.into()))?;
+        let pub_key = pub_key
+            .as_array()
+            .ok_or(ProvisioningError::MissingPublicKey)?;
 
         let aci_identity_key_pair =
             aci_identity_store.get_identity_key_pair().await?;
@@ -482,10 +478,10 @@ impl AccountManager {
             auth_credential_salt: None,
         };
 
-        let cipher = ProvisioningCipher::from_public(pub_key);
-
-        let encrypted = cipher.encrypt(csprng, msg)?;
-        self.send_provisioning_message(ephemeral_id, encrypted)
+        let encrypted =
+            encrypt_provision_message(csprng, pub_key, &msg.encode_to_vec())
+                .map_err(ProvisioningError::from)?;
+        self.send_provisioning_message(ephemeral_id, &encrypted)
             .await?;
         Ok(())
     }

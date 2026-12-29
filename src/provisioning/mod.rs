@@ -1,12 +1,9 @@
-mod cipher;
 mod pipe;
 
 use std::array::TryFromSliceError;
 use std::convert::TryInto;
 
 use libsignal_account_keys::{AccountEntropyPool, InvalidAccountEntropyPool};
-
-pub use cipher::ProvisioningCipher;
 
 use base64::Engine;
 use futures::{pin_mut, StreamExt};
@@ -37,9 +34,7 @@ use crate::{
     push_service::{HttpAuth, PushService, ServiceIds},
 };
 
-pub use crate::proto::{
-    ProvisionEnvelope, ProvisionMessage, ProvisioningVersion,
-};
+pub use crate::proto::{ProvisionMessage, ProvisioningVersion};
 
 pub struct ProvisioningSecrets {
     pub credentials: ServiceCredentials,
@@ -53,8 +48,8 @@ pub struct ProvisioningSecrets {
 pub enum ProvisioningError {
     #[error("no provisioning URL received")]
     MissingUrl,
-    #[error("bad version number (unsupported)")]
-    BadVersionNumber,
+    #[error("could not encrypt or decrypt it: {0}")]
+    Encryption(#[from] libsignal_provisioning::ProvisioningError),
     #[error("missing public key")]
     MissingPublicKey,
     #[error("missing private key")]
@@ -75,11 +70,6 @@ pub enum ProvisioningError {
     InvalidPhoneNumber(<E164 as std::str::FromStr>::Err),
     #[error("missing provisioning code")]
     MissingProvisioningCode,
-    #[error("mismatched MAC")]
-    MismatchedMac,
-    #[error("AES CBC padding error: {0}")]
-    AesPaddingError(aes::cipher::block_padding::Error),
-
     #[error("invalid provisioning step received")]
     InvalidStep,
 
@@ -95,8 +85,6 @@ pub enum ProvisioningError {
     ProtocolError(#[from] libsignal_protocol::SignalProtocolError),
     #[error("invalid device ID: {0}")]
     InvalidDeviceId(#[from] libsignal_core::InvalidDeviceId),
-    #[error("ProvisioningCipher in encrypt-only mode")]
-    EncryptOnlyProvisioningCipher,
     #[error("invalid profile key bytes")]
     InvalidProfileKey(TryFromSliceError),
     #[error("invalid account entropy pool: {0}")]

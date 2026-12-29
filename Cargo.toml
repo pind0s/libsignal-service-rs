@@ -16,6 +16,7 @@ libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag =
 libsignal-message-backup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2" }
 libsignal-net = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2", optional = true }
 libsignal-net-infra = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2", optional = true }
+libsignal-provisioning = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2" }
 libsignal-net-grpc = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2" }
 signal-crypto = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2" }
 zkgroup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2" }
