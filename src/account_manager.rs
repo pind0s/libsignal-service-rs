@@ -705,7 +705,7 @@ fn decrypt_device_name_from_device_info(
         Ok(name) => crate::decrypt_device_name(aci.private_key(), &name),
         Err(_) => {
             let name = String::from_utf8_lossy(data).into_owned();
-            tracing::trace!(name, "device name is not encrypted");
+            tracing::trace!("device name is not encrypted");
             Ok(name)
         },
     }

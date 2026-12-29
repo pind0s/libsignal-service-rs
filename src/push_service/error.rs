@@ -1,3 +1,5 @@
+use std::error::Error as _;
+
 use aes::cipher::block_padding;
 use libsignal_core::curve::CurveError;
 use libsignal_protocol::{
@@ -46,7 +48,8 @@ pub enum ServiceError {
     #[error("i/o error")]
     IO(#[from] std::io::Error),
 
-    #[error("Error decoding JSON: {0}")]
+    // `serde_json`'s own text can have values from the answer in it.
+    #[error("Error decoding JSON: {:?} error at line {} column {}", .0.classify(), .0.line(), .0.column())]
     JsonDecodeError(#[from] serde_json::Error),
     #[error("Error decoding protobuf frame: {0}")]
     ProtobufDecodeError(#[from] prost::DecodeError),
@@ -61,11 +64,11 @@ pub enum ServiceError {
     },
     #[error("Authorization failed")]
     Unauthorized,
-    #[error("Registration lock is set: {0:?}")]
+    #[error("Registration lock is set")]
     Locked(RegistrationLockFailure),
 
-    #[error("Unexpected response: HTTP {status}: {body}")]
-    UnhandledResponseCode { status: StatusCode, body: String },
+    #[error("Unexpected response: HTTP {status}")]
+    UnhandledResponseCode { status: StatusCode },
 
     #[error("Websocket error: {0}")]
     WsError(Box<reqwest_websocket::Error>),
@@ -93,7 +96,7 @@ pub enum ServiceError {
     #[error("invalid device id: {0}")]
     InvalidDeviceId(#[from] libsignal_core::InvalidDeviceId),
 
-    #[error("Proof required: {0:?}")]
+    #[error("Proof required")]
     ProofRequiredError(ProofRequired),
 
     #[error("{0:?}")]
@@ -169,18 +172,18 @@ pub enum ServiceError {
     NoSuchSession,
     #[error("invalid or malformed verification session id")]
     InvalidVerificationSessionId,
-    #[error("verification token rejected: {0:?}")]
+    #[error("verification token rejected")]
     TokenNotAccepted(RegistrationSessionMetadataResponse),
-    #[error("verification session conflict: {0:?}")]
+    #[error("verification session conflict")]
     RegistrationSessionConflict(RegistrationSessionMetadataResponse),
-    #[error("verification session rate limited: {session:?}")]
+    #[error("verification session rate limited")]
     VerificationSessionRateLimited {
         session: RegistrationSessionMetadataResponse,
         retry_after: Option<chrono::Duration>,
     },
-    #[error("verification transport not allowed: {0:?}")]
+    #[error("verification transport not allowed")]
     InvalidTransportMode(RegistrationSessionMetadataResponse),
-    #[error("verification code delivery failed: {0:?}")]
+    #[error("verification code delivery failed")]
     VerificationDeliveryFailed(VerificationDeliveryFailure),
     #[error("device transfer required")]
     DeviceTransferAvailable,
@@ -215,7 +218,8 @@ pub enum ServiceError {
     #[cfg(feature = "cdsi")]
     CdsiLookupError(#[from] libsignal_net::cdsi::LookupError),
 
-    #[error("gRPC error: {0}")]
+    // The message is the server's, but the source is from this side.
+    #[error("gRPC error: {:?}, source: {:?}", .0.code(), .0.source())]
     Grpc(Box<tonic::Status>),
 
     #[error("gRPC transport error: {0}")]
@@ -243,10 +247,7 @@ impl From<AttachmentCipherError> for ServiceError {
 impl From<reqwest::Error> for ServiceError {
     fn from(error: reqwest::Error) -> Self {
         match error.status() {
-            Some(status) => Self::UnhandledResponseCode {
-                status,
-                body: String::new(),
-            },
+            Some(status) => Self::UnhandledResponseCode { status },
             // The URL can name people.
             None => Self::Http(error.without_url()),
         }
@@ -272,6 +273,15 @@ mod tests {
     use reqwest_websocket::HandshakeError;
 
     use super::*;
+
+    #[test]
+    fn an_error_doesn_t_tell_what_the_server_answered() {
+        let json = serde_json::from_str::<u32>("\"secret\"").unwrap_err();
+        let status = tonic::Status::internal("secret");
+        for error in [ServiceError::from(json), ServiceError::from(status)] {
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
+    }
 
     #[test]
     fn a_refused_login_is_told_apart_from_a_busy_server() {

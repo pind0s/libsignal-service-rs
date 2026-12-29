@@ -16,7 +16,7 @@ where
 {
     let status = response.status_code();
     let body = response.text().await?;
-    from_str_or_unhandled(status, body)
+    from_str_or_unhandled(status, &body)
 }
 
 /// As [`json_or_unhandled`], but yields `None` for a body-less response.
@@ -33,23 +33,23 @@ where
     if body.trim().is_empty() {
         return Ok(None);
     }
-    from_str_or_unhandled(status, body).map(Some)
+    from_str_or_unhandled(status, &body).map(Some)
 }
 
 fn from_str_or_unhandled<T>(
     status: StatusCode,
-    body: String,
+    body: &str,
 ) -> Result<T, ServiceError>
 where
     T: for<'de> serde::Deserialize<'de>,
 {
-    serde_json::from_str(&body).map_err(move |error| {
+    serde_json::from_str(body).map_err(|error| {
+        let error = ServiceError::from(error);
         tracing::error!(%error, "JSON decoding in error handling failed; returning UnhandledResponseCode");
-        ServiceError::UnhandledResponseCode { status, body }
+        ServiceError::UnhandledResponseCode { status }
     })
 }
 
-pub(crate) fn parse_retry_after(header: &str) -> Option<chrono::Duration> {
 /// No limit of Signal's server lasts longer.
 const LONGEST_RETRY_AFTER: i64 = 24 * 60 * 60;
 
@@ -58,6 +58,7 @@ pub(crate) fn retry_after_seconds(seconds: i64) -> Option<chrono::Duration> {
         .then(|| chrono::Duration::seconds(seconds.min(LONGEST_RETRY_AFTER)))
 }
 
+pub(crate) fn parse_retry_after(header: &str) -> Option<chrono::Duration> {
     let val = header.parse::<i64>().inspect_err(
         |error| tracing::warn!(%error, "could not parse rate limit duration"),
     ).ok()?;
@@ -97,11 +98,7 @@ where
         // (request rejected); no StatusCode constants exist for these.
         code if code.as_u16() == 499 => Err(ServiceError::DeprecatedVersion),
         code if code.as_u16() == 508 => Err(ServiceError::ServerRejected),
-        code => {
-            let body = response.text().await?;
-            tracing::debug!(status_code = %code, %body, "unhandled HTTP response");
-            Err(ServiceError::UnhandledResponseCode { status: code, body })
-        },
+        status => Err(ServiceError::UnhandledResponseCode { status }),
     }
 }
 
@@ -303,6 +300,9 @@ impl SignalServiceResponse for WebSocketResponseMessage {
             .iter()
             .filter_map(|hdr| hdr.split_once(":"))
             .find(|(header, _body)| header.trim().eq_ignore_ascii_case(name))?;
+        Some(value.trim())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -319,8 +319,5 @@ mod tests {
         for senseless in ["-1", "-9223372036854775808", "9223372036854775808"] {
             assert_eq!(parse_retry_after(senseless), None);
         }
-    }
-}
-        Some(value.trim())
     }
 }

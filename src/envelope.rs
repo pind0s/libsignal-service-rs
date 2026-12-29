@@ -1,6 +1,21 @@
+use std::fmt;
+
 pub use crate::proto::Envelope;
 use libsignal_core::Pni;
 use libsignal_protocol::ServiceId;
+
+impl fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Envelope")
+            .field("type", &self.r#type())
+            .field("source", &self.parse_source_service_id())
+            .field("source_device", &self.source_device_id())
+            .field("server_guid", &self.parse_server_guid())
+            .field("client_timestamp", &self.client_timestamp())
+            .field("content_size", &self.content().len())
+            .finish_non_exhaustive()
+    }
+}
 
 impl Envelope {
     pub fn is_unidentified_sender(&self) -> bool {
@@ -82,9 +97,18 @@ impl Envelope {
     }
 }
 
-pub(crate) const CIPHER_KEY_SIZE: usize = 32;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub(crate) const VERSION_OFFSET: usize = 0;
-pub(crate) const VERSION_LENGTH: usize = 1;
-pub(crate) const IV_OFFSET: usize = VERSION_OFFSET + VERSION_LENGTH;
-pub(crate) const IV_LENGTH: usize = 16;
+    #[test]
+    fn an_envelope_is_logged_without_its_content() {
+        let envelope = Envelope {
+            content: Some(vec![211; 3]),
+            ..Default::default()
+        };
+        let logged = format!("{envelope:?}");
+        assert!(!logged.contains("211"));
+        assert!(logged.contains("content_size: 3"));
+    }
+}

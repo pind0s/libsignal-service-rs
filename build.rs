@@ -31,6 +31,12 @@ fn main() {
     let mut prost_build = prost_build::Config::new();
     prost_build
         .default_package_filename("signal")
+        // They have one that leaves out what's in them.
+        .skip_debug([
+            "Envelope",
+            "WebSocketRequestMessage",
+            "WebSocketResponseMessage",
+        ])
         .compile_protos(&input, &[protobuf])
         .unwrap();
 }

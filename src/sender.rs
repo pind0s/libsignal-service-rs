@@ -165,7 +165,7 @@ pub enum MessageSenderError {
     #[error("Exceeded maximum number of retries")]
     MaximumRetriesLimitExceeded,
 
-    #[error("Proof of type {options:?} required using token {token}")]
+    #[error("Proof of type {options:?} required")]
     ProofRequired { token: String, options: Vec<String> },
 
     #[error("Recipient not found: {service_id:?}")]
@@ -731,7 +731,6 @@ where
                     }
                 },
                 Err(ServiceError::ProofRequiredError(ref p)) => {
-                    tracing::debug!("{:?}", p);
                     return Err(MessageSenderError::ProofRequired {
                         token: p.token.clone(),
                         options: p.options.clone(),
@@ -853,9 +852,7 @@ where
         if self.is_multi_device().await {
             let content = sync.into().into();
             let timestamp = Utc::now().timestamp_millis() as u64;
-            debug!(
-                "sending multi-device sync message with content {content:?}"
-            );
+            debug!("sending multi-device sync message");
             self.try_send_message(
                 self.local_aci.into(),
                 None,
@@ -1025,8 +1022,8 @@ pub fn sent_transcript<'a>(
     let (message, edit_message) = match content.content {
         Some(Content::DataMessage(message)) => (Some(message), None),
         Some(Content::EditMessage(edit)) => (None, Some(edit)),
-        content => {
-            tracing::trace!(?content, "not syncing to self");
+        _ => {
+            tracing::trace!("not syncing to self");
             return None;
         },
     };

@@ -155,7 +155,8 @@ const RETRY_INFO_TYPE_URL: &str = "type.googleapis.com/google.rpc.RetryInfo";
 
 impl From<Status> for ServiceError {
     fn from(status: Status) -> Self {
-        tracing::debug!(code = ?status.code(), message = status.message(), "gRPC call failed");
+        // The message is the server's, but the source is from this side.
+        tracing::debug!(code = ?status.code(), source = ?status.source(), "gRPC call failed");
         match status.code() {
             Code::Unauthenticated | Code::PermissionDenied => {
                 ServiceError::Unauthorized
@@ -363,7 +364,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[tokio::test]
     async fn gives_up_on_a_proxy_without_an_answer() {
         let (listener, address) = listen().await;
         let proxies = Matcher::builder().all(address).build();
@@ -377,6 +377,7 @@ mod tests {
         assert_eq!(status.code(), Code::Unavailable, "{status:?}");
     }
 
+    #[tokio::test]
     async fn gives_up_on_a_call_without_an_answer() {
         let status = call_silent_server("http").await;
         assert_eq!(status.code(), Code::Cancelled, "{status:?}");

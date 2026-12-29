@@ -110,9 +110,6 @@ impl SignalWebSocket<Unidentified> {
                 | usernames::UsernameError::DiscriminatorTooLarge => {}
             };
             tracing::warn!(error=%e, "username link decrypted to an invalid username");
-            tracing::debug!(error=%e,
-                "username link decrypted to '{plaintext_username}', which is not valid"
-            );
             // The user didn't ever type this username, so the precise way in which it's invalid
             // isn't important. Treat this equivalent to having found garbage data in the link. This
             // simplifies error handling for callers.

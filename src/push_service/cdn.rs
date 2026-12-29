@@ -321,7 +321,7 @@ impl PushService {
         Ok(file)
     }
 
-    #[tracing::instrument(skip(self), level=tracing::Level::TRACE)]
+    #[tracing::instrument(skip_all, level=tracing::Level::TRACE)]
     pub(crate) async fn get_attachment_resumable_upload_url(
         &mut self,
         attachment_upload_form: &AttachmentUploadForm,
@@ -369,7 +369,7 @@ impl PushService {
             .parse()?)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, resumable_url))]
     async fn get_attachment_resume_info_cdn2(
         &mut self,
         resumable_url: &Url,
@@ -432,7 +432,7 @@ impl PushService {
         }
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip_all)]
     async fn get_attachment_resume_info_cdn3(
         &mut self,
         resumable_url: &Url,
@@ -476,7 +476,7 @@ impl PushService {
     /// Upload attachment
     ///
     /// Returns attachment ID and the attachment digest
-    #[tracing::instrument(skip(self, headers, content))]
+    #[tracing::instrument(skip(self, resumable_url, headers, content))]
     pub(crate) async fn upload_attachment_v4(
         &mut self,
         cdn_id: u32,
@@ -542,7 +542,7 @@ impl PushService {
         Ok(key)
     }
 
-    #[tracing::instrument(skip(self, content))]
+    #[tracing::instrument(skip(self, resumable_url, content))]
     async fn upload_to_cdn2(
         &mut self,
         resumable_url: &Url,
@@ -584,7 +584,7 @@ impl PushService {
         })
     }
 
-    #[tracing::instrument(skip(self, content))]
+    #[tracing::instrument(skip(self, resumable_url, headers, content))]
     async fn upload_to_cdn3(
         &mut self,
         resumable_url: &Url,
@@ -683,11 +683,11 @@ mod tests {
     use super::*;
     use crate::{
         attachment_cipher::encrypt_in_place, configuration::SignalServers,
+        push_service::client_builder,
     };
 
     const STEP: usize = 4 * 1024 * 1024;
     const LENGTH: usize = 8 * STEP;
-        push_service::client_builder,
 
     /// A server that takes in little ahead of what it reads.
     fn listen() -> TcpListener {
@@ -747,14 +747,10 @@ mod tests {
             download(gone, 4).await,
             Err(ServiceError::UnhandledResponseCode {
                 status: StatusCode::NOT_FOUND,
-                ..
             })
         );
     }
 
-    #[tokio::test]
-    async fn an_archive_goes_on_where_its_download_broke_off() {
-        let service = PushService::new(SignalServers::Staging, None, "test");
     #[tokio::test]
     async fn an_upload_starts_at_the_cdn_wherever_the_server_says() {
         // Plays a proxy, which nothing gets past.
@@ -786,6 +782,9 @@ mod tests {
         assert!(request.starts_with("CONNECT cdn2-staging.signal.org:443 "));
     }
 
+    #[tokio::test]
+    async fn an_archive_goes_on_where_its_download_broke_off() {
+        let service = PushService::new(SignalServers::Staging, None, "test");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("archive");
         let download = async |answer: &str, limit| {
@@ -817,13 +816,13 @@ mod tests {
             content-range: bytes 3-7/8\r\ncontent-length: 5\r\n\r\nt two";
         let (result, ..) = download(rest, 7).await;
         assert_matches!(result, Err(ServiceError::AttachmentTooLarge));
+
         let endless = "HTTP/1.1 206 Partial Content\r\n\
             content-range: bytes 3-7/8\r\ntransfer-encoding: chunked\r\n\r\n\
             6\r\nt two!\r\n";
         let (result, ..) = download(endless, 8).await;
         assert_matches!(result, Err(ServiceError::InvalidFrame { .. }));
         assert_eq!(std::fs::read(&path).unwrap(), b"part");
-
 
         let (result, request, seen) = download(rest, 8).await;
         result.unwrap();

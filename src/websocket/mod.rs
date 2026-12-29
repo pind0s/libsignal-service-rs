@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::marker::PhantomData;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -130,29 +131,7 @@ impl SignalWebSocketProcess {
     ) -> Result<(), ServiceError> {
         use prost::Message;
         let msg = WebSocketMessage::decode(frame)?;
-        if let Some(request) = &msg.request {
-            tracing::trace!(
-                msg_type =? msg.r#type(),
-                request.id,
-                request.verb,
-                request.path,
-                request_body_size_bytes = request.body.as_ref().map(|x| x.len()).unwrap_or(0),
-                ?request.headers,
-                "decoded WebSocketMessage request"
-            );
-        } else if let Some(response) = &msg.response {
-            tracing::trace!(
-                msg_type =? msg.r#type(),
-                response.status,
-                response.message,
-                response_body_size_bytes = response.body.as_ref().map(|x| x.len()).unwrap_or(0),
-                ?response.headers,
-                response.id,
-                "decoded WebSocketMessage response"
-            );
-        } else {
-            tracing::debug!("decoded {msg:?}");
-        }
+        tracing::trace!(?msg, "decoded WebSocketMessage");
 
         use web_socket_message::Type;
         match (msg.r#type(), msg.request, msg.response) {
@@ -178,11 +157,9 @@ impl SignalWebSocketProcess {
                 if let Some(id) = response.id {
                     if let Some(responder) = self.outgoing_requests.remove(&id)
                     {
-                        if let Err(e) = responder.send(Ok(response)) {
+                        if responder.send(Ok(response)).is_err() {
                             tracing::warn!(
-                                "Could not deliver response for id {}: {:?}",
-                                id,
-                                e
+                                "Could not deliver response for id {id}"
                             );
                         }
                     } else if let Some(_x) =
@@ -204,8 +181,6 @@ impl SignalWebSocketProcess {
                             );
                             return Err(ServiceError::UnhandledResponseCode {
                                 status,
-                                body: String::from_utf8_lossy(response.body())
-                                    .into_owned(),
                             });
                         }
                     } else {
@@ -264,14 +239,7 @@ impl SignalWebSocketProcess {
                                     .filter(|x| !self.outgoing_requests.contains_key(x))
                                     .unwrap_or_else(|| self.next_request_id()),
                             );
-                            tracing::trace!(
-                                request.id,
-                                request.verb,
-                                request.path,
-                                request_body_size_bytes = request.body.as_ref().map(|x| x.len()),
-                                ?request.headers,
-                                "sending WebSocketRequestMessage",
-                            );
+                            tracing::trace!(?request, "sending WebSocketRequestMessage");
 
                             self.outgoing_requests.insert(request.id.unwrap(), responder);
                             let msg = WebSocketMessage {
@@ -500,6 +468,27 @@ impl<C: WebSocketType> SignalWebSocket<C> {
     }
 }
 
+impl fmt::Debug for WebSocketRequestMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSocketRequestMessage")
+            .field("id", &self.id)
+            .field("verb", &self.verb)
+            .field("path", &self.path)
+            .field("body_size", &self.body().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for WebSocketResponseMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSocketResponseMessage")
+            .field("id", &self.id)
+            .field("status", &self.status)
+            .field("body_size", &self.body().len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl WebSocketResponseMessage {
     pub async fn json<T: for<'a> serde::Deserialize<'a>>(
         &self,
@@ -589,6 +578,28 @@ mod tests {
             .send(tungstenite::Message::Binary(frame))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn a_request_and_a_response_are_logged_without_what_is_in_them() {
+        let body = Some(vec![211; 3]);
+        let headers = vec!["secret: secret".to_owned()];
+        let request = WebSocketRequestMessage {
+            path: Some("/v1/address".to_owned()),
+            body: body.clone(),
+            headers: headers.clone(),
+            ..Default::default()
+        };
+        let response = WebSocketResponseMessage {
+            status: Some(500),
+            message: Some("secret".to_owned()),
+            body,
+            headers,
+            ..Default::default()
+        };
+        let logged = format!("{request:?} {response:?}");
+        assert!(!logged.contains("211") && !logged.contains("secret"));
+        assert!(logged.contains("/v1/address") && logged.contains("500"));
     }
 
     #[tokio::test]

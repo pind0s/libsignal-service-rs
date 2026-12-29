@@ -48,27 +48,6 @@ impl<S> fmt::Debug for ServiceCipher<S> {
     }
 }
 
-fn debug_envelope(envelope: &Envelope) -> String {
-    if envelope.content.is_none() {
-        "Envelope { empty }".to_string()
-    } else {
-        format!(
-            "Envelope {{ \
-                 source_address: {:?}, \
-                 source_device: {:?}, \
-                 server_guid: {:?}, \
-                 client_timestamp: {:?}, \
-                 content: {} bytes, \
-             }}",
-            envelope.parse_source_service_id(),
-            envelope.source_device_id(),
-            envelope.server_guid(),
-            envelope.client_timestamp(),
-            envelope.content().len(),
-        )
-    }
-}
-
 impl<S> ServiceCipher<S>
 where
     S: ProtocolStore + SenderKeyStore + SessionStoreExt + Clone,
@@ -100,7 +79,7 @@ where
     ///
     /// **NOTE**: must process `Metadata::pni_verified` to confirm the sender's
     /// PNI, not the raw side-car message.
-    #[tracing::instrument(skip(envelope, csprng), fields(envelope = debug_envelope(&envelope)))]
+    #[tracing::instrument(skip(csprng))]
     pub async fn open_envelope<R: Rng + CryptoRng>(
         &mut self,
         envelope: Envelope,
@@ -273,7 +252,7 @@ where
     /// Triage of legacy messages happens inside this method, as opposed to the
     /// Java implementation, because it makes the borrow checker and the
     /// author happier.
-    #[tracing::instrument(skip(envelope, csprng), fields(envelope = debug_envelope(envelope)))]
+    #[tracing::instrument(skip(csprng))]
     async fn decrypt<R: Rng + CryptoRng>(
         &mut self,
         envelope: &Envelope,
