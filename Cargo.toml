@@ -62,7 +62,8 @@ hyper-util = { version = "0.1", default-features = false, features = [
   "client-proxy",
   "tokio",
 ] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+# From 0.23.46 on it can check the signatures of the newest root in `certs`.
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs"] }
 reqwest-websocket = { version = "0.6.0", features = ["json"] }
 tonic = { version = "0.14", default-features = false, features = [
   "transport",

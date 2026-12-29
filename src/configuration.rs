@@ -11,7 +11,7 @@ use zkgroup::ServerPublicParams;
 
 use crate::push_service::{HttpAuth, DEFAULT_DEVICE_ID};
 
-const SIGNAL_ROOT_CERTIFICATE_AUTHORITIES: [&str; 2] = [
+const SIGNAL_ROOT_CERTIFICATE_AUTHORITIES: [&str; 3] = [
     include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/certs/signal-root-ca-2022-01-26.pem"
@@ -19,6 +19,10 @@ const SIGNAL_ROOT_CERTIFICATE_AUTHORITIES: [&str; 2] = [
     include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/certs/signal-root-ca-2026-06-16.pem"
+    )),
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/certs/signal-root-ca-2026-12-04.pem"
     )),
 ];
 
@@ -257,5 +261,52 @@ impl From<&SignalServers> for ServiceConfiguration {
                     &BASE64_RELAXED.decode("AMhf5ywVwITZMsff/eCyudZx9JDmkkkbV6PInzG4p8x3VqVJSFiMvnvlEKWuRob/1eaIetR31IYeAbm0NdOuHH8Qi+Rexi1wLlpzIo1gstHWBfZzy1+qHRV5A4TqPp15YzBPm0WSggW6PbSn+F4lf57VCnHF7p8SvzAA2ZZJPYJURt8X7bbg+H3i+PEjH9DXItNEqs2sNcug37xZQDLm7X36nOoGPs54XsEGzPdEV+itQNGUFEjY6X9Uv+Acuks7NpyGvCoKxGwgKgE5XyJ+nNKlyHHOLb6N1NuHyBrZrgtY/JYJHRooo5CEqYKBqdFnmbTVGEkCvJKxLnjwKWf+fEPoWeQFj5ObDjcKMZf2Jm2Ae69x+ikU5gBXsRmoF94GXTLfN0/vLt98KDPnxwAQL9j5V1jGOY8jQl6MLxEs56cwXN0dqCnImzVH3TZT1cJ8SW1BRX6qIVxEzjsSGx3yxF3suAilPMqGRp4ffyopjMD1JXiKR2RwLKzizUe5e8XyGOy9fplzhw3jVzTRyUZTRSZKkMLWcQ/gv0E4aONNqs4P+NameAZYOD12qRkxosQQP5uux6B2nRyZ7sAV54DgFyLiRcq1FvwKw2EPQdk4HDoePrO/RNUbyNddnM/mMgj4FW65xCoT1LmjrIjsv/Ggdlx46ueczhMgtBunx1/w8k8V+l8LVZ8gAT6wkU5J+DPQalQguMg12Jzug3q4TbdHiGCmD9EunCwOmsLuLJkz6EcSYXtrlDEnAM+hicw7iergYLLlMXpfTdGxJCWJmP4zqUFeTTmsmhsjGBt7NiEB/9pFFEB3pSbf4iiUukw63Eo8Aqnf4iwob6X1QviCWuc8t0LUlT9vALgh/f2DPVOOmR0RW6bgRvc7DSF20V/omg+YBw==").unwrap()).unwrap(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use rustls::{
+        client::{danger::ServerCertVerifier, WebPkiServerVerifier},
+        crypto::aws_lc_rs,
+        pki_types::{pem::PemObject, CertificateDer, UnixTime},
+        RootCertStore,
+    };
+
+    use super::*;
+
+    fn certificate(pem: &str) -> CertificateDer<'static> {
+        CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_chain_that_ends_at_an_ml_dsa_root_can_be_checked() {
+        let is_trusted = |roots: &[&str]| {
+            let mut store = RootCertStore::empty();
+            for root in roots {
+                store.add(certificate(root)).unwrap();
+            }
+            let provider = Arc::new(aws_lc_rs::default_provider());
+            WebPkiServerVerifier::builder_with_provider(
+                Arc::new(store),
+                provider,
+            )
+            .build()
+            .unwrap()
+            .verify_server_cert(
+                &certificate(include_str!("../certs/test/ml-dsa-87-leaf.pem")),
+                &[],
+                &"localhost".try_into().unwrap(),
+                &[],
+                // In 2030.
+                UnixTime::since_unix_epoch(Duration::from_secs(1_900_000_000)),
+            )
+            .is_ok()
+        };
+        let root = include_str!("../certs/test/ml-dsa-87-root.pem");
+        assert!(is_trusted(&[root]));
+        assert!(!is_trusted(&SIGNAL_ROOT_CERTIFICATE_AUTHORITIES));
     }
 }
