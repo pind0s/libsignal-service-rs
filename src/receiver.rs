@@ -7,6 +7,9 @@ use crate::{
     push_service::*,
 };
 
+/// As in Signal-Android.
+const MAX_CONTACT_LIST_SIZE: u64 = 100 * 1024 * 1024;
+
 /// Equivalent of Java's `SignalServiceMessageReceiver`.
 #[derive(Clone)]
 pub struct MessageReceiver {
@@ -49,9 +52,10 @@ impl MessageReceiver {
         ServiceError,
     > {
         if let Some(blob) = &contacts.blob {
-            // No attachment can be larger.
-            let limit = u32::MAX.into();
-            let list = self.service.get_attachment(blob, None, limit).await?;
+            let list = self
+                .service
+                .get_attachment(blob, None, MAX_CONTACT_LIST_SIZE)
+                .await?;
             Ok(DeviceContactsIterator::new(Bytes::from(list)))
         } else {
             Ok(DeviceContactsIterator::default())
@@ -101,5 +105,41 @@ impl Iterator for DeviceContactsIterator {
         };
 
         Some(Contact::from_proto(contact_details, avatar_data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+    use crate::{
+        configuration::SignalServers,
+        proto::{sync_message::Contacts, AttachmentPointer},
+    };
+
+    #[tokio::test]
+    async fn a_contact_list_over_the_limit_isn_t_downloaded() {
+        let service = PushService::new(SignalServers::Staging, None, "test");
+        // It names no file, which is the error once the size is fine.
+        let retrieve = async |size: u64| {
+            let contacts = Contacts {
+                blob: Some(AttachmentPointer {
+                    size: Some(size.try_into().unwrap()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut receiver = MessageReceiver::new(service.clone());
+            receiver.retrieve_contacts(&contacts).await.err()
+        };
+        assert_matches!(
+            retrieve(MAX_CONTACT_LIST_SIZE).await,
+            Some(ServiceError::InvalidFrame { .. })
+        );
+        assert_matches!(
+            retrieve(MAX_CONTACT_LIST_SIZE + 1).await,
+            Some(ServiceError::AttachmentTooLarge)
+        );
     }
 }

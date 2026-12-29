@@ -242,6 +242,10 @@ impl PushService {
         progress(have, total);
         while let Some(chunk) = response.chunk().await? {
             have += chunk.len() as u64;
+            // Only the server says that these fit together.
+            (have <= total).ok_or(ServiceError::InvalidFrame {
+                reason: "the CDN sent more than the file's size",
+            })?;
             file.write_all(&chunk).await?;
             // `write_all` doesn't wait for the file to have it.
             file.flush().await?;
@@ -813,6 +817,13 @@ mod tests {
             content-range: bytes 3-7/8\r\ncontent-length: 5\r\n\r\nt two";
         let (result, ..) = download(rest, 7).await;
         assert_matches!(result, Err(ServiceError::AttachmentTooLarge));
+        let endless = "HTTP/1.1 206 Partial Content\r\n\
+            content-range: bytes 3-7/8\r\ntransfer-encoding: chunked\r\n\r\n\
+            6\r\nt two!\r\n";
+        let (result, ..) = download(endless, 8).await;
+        assert_matches!(result, Err(ServiceError::InvalidFrame { .. }));
+        assert_eq!(std::fs::read(&path).unwrap(), b"part");
+
 
         let (result, request, seen) = download(rest, 8).await;
         result.unwrap();
