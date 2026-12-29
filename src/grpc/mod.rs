@@ -12,7 +12,7 @@ use tonic::{
 
 use crate::{
     configuration::{self, ServiceConfiguration},
-    push_service::{HttpAuth, ServiceError},
+    push_service::{response::retry_after_seconds, HttpAuth, ServiceError},
 };
 
 pub use libsignal_net_grpc::proto;
@@ -167,10 +167,8 @@ fn retry_after(status: &Status) -> Option<chrono::Duration> {
     let delay = proto::google::rpc::RetryInfo::decode(info.value.as_slice())
         .ok()?
         .retry_delay?;
-    Some(
-        chrono::Duration::seconds(delay.seconds)
-            + chrono::Duration::nanoseconds(delay.nanos.into()),
-    )
+    // Rounded up, as a bit too early is too early.
+    retry_after_seconds(delay.seconds.saturating_add((delay.nanos > 0).into()))
 }
 
 #[cfg(test)]
@@ -186,6 +184,33 @@ mod tests {
 
     /// Calls a server that takes the connection but never answers.
     async fn call_silent_server(scheme: &str) -> Status {
+    #[test]
+    fn a_senseless_retry_delay_is_ignored_or_cut_to_a_day() {
+        let retry_after = |seconds, nanos| {
+            let retry_delay = Some(prost_types::Duration { seconds, nanos });
+            let info = proto::google::rpc::RetryInfo { retry_delay };
+            let details = proto::google::rpc::Status {
+                details: vec![prost_types::Any {
+                    type_url: RETRY_INFO_TYPE_URL.to_owned(),
+                    value: info.encode_to_vec(),
+                }],
+                ..Default::default()
+            };
+            let details = details.encode_to_vec().into();
+            retry_after(&Status::with_details(
+                Code::ResourceExhausted,
+                "",
+                details,
+            ))
+        };
+        let seconds = chrono::Duration::seconds;
+        assert_eq!(retry_after(30, 0), Some(seconds(30)));
+        assert_eq!(retry_after(30, 1), Some(seconds(31)));
+        let longest = Some(chrono::Duration::days(1));
+        assert_eq!(retry_after(i64::MAX, i32::MAX), longest);
+        assert_eq!(retry_after(i64::MIN, i32::MIN), None);
+    }
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let mut cfg = ServiceConfiguration::from(SignalServers::Staging);

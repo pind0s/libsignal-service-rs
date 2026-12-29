@@ -50,11 +50,19 @@ where
 }
 
 pub(crate) fn parse_retry_after(header: &str) -> Option<chrono::Duration> {
+/// No limit of Signal's server lasts longer.
+const LONGEST_RETRY_AFTER: i64 = 24 * 60 * 60;
+
+pub(crate) fn retry_after_seconds(seconds: i64) -> Option<chrono::Duration> {
+    (seconds >= 0)
+        .then(|| chrono::Duration::seconds(seconds.min(LONGEST_RETRY_AFTER)))
+}
+
     let val = header.parse::<i64>().inspect_err(
         |error| tracing::warn!(%error, "could not parse rate limit duration"),
     ).ok()?;
 
-    Some(chrono::Duration::seconds(val))
+    retry_after_seconds(val)
 }
 
 /// Baseline HTTP→[`ServiceError`] mapping for responses that do not need
@@ -295,6 +303,24 @@ impl SignalServiceResponse for WebSocketResponseMessage {
             .iter()
             .filter_map(|hdr| hdr.split_once(":"))
             .find(|(header, _body)| header.trim().eq_ignore_ascii_case(name))?;
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+
+    use super::*;
+
+    #[test]
+    fn a_senseless_retry_after_is_ignored_or_cut_to_a_day() {
+        assert_eq!(parse_retry_after("30"), Some(Duration::seconds(30)));
+        for huge in ["86401", "9223372036854775", "9223372036854775807"] {
+            assert_eq!(parse_retry_after(huge), Some(Duration::days(1)));
+        }
+        for senseless in ["-1", "-9223372036854775808", "9223372036854775808"] {
+            assert_eq!(parse_retry_after(senseless), None);
+        }
+    }
+}
         Some(value.trim())
     }
 }

@@ -99,4 +99,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [features]
 default = ["cdsi"]
 phonenumber = ["dep:phonenumber"]
+prost-types = "0.14"
 cdsi = ["dep:libsignal-net", "dep:libsignal-net-infra"]
