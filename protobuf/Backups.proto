@@ -90,6 +90,7 @@ message AccountData {
     AutoDownloadOption audio = 2;
     AutoDownloadOption video = 3;
     AutoDownloadOption documents = 4;
+    bool autoDownloadLargeFiles = 5;
   }
 
   enum AppTheme {
@@ -186,6 +187,10 @@ message AccountData {
     NavigationBarSize navigationBarSize = 3; // If unset, treat the same as "Unknown" case
   }
 
+  message IOSSpecificSettings {
+    bool isSystemCallLogEnabled = 1;
+  }
+
   bytes profileKey = 1;
   optional string username = 2;
   UsernameLink usernameLink = 3;
@@ -202,6 +207,8 @@ message AccountData {
   string bioText = 13;
   string bioEmoji = 14;
   reserved /*keyTransparencyData*/ 15;
+  IOSSpecificSettings iosSpecificSettings = 16;
+  // NEXT ID: 18
 }
 
 message Recipient {
@@ -214,6 +221,7 @@ message Recipient {
     Self self = 5;
     ReleaseNotes releaseNotes = 6;
     CallLink callLink = 7;
+    DeletedContact deletedContact = 8;
   }
 }
 
@@ -294,6 +302,7 @@ message Contact {
   optional bytes keyTransparencyData = 22;
   uint64 blockedAtTimestamp = 23; // if `blocked` is true, 0 means unknown block time
   Name sharedName = 24; // absent iff both `given` and `family` are empty, name provided by third party
+  uint64 hiddenAtTimestamp = 25; // if `visibility` is not VISIBLE, 0 means unknown hide time
 }
 
 message Group {
@@ -400,6 +409,8 @@ message Self {
 }
 
 message ReleaseNotes {}
+
+message DeletedContact {}
 
 message Chat {
   uint64 id = 1; // generated id for reference only within this file
@@ -894,7 +905,7 @@ message Quote {
   optional Text text = 3;
   repeated QuotedAttachment attachments = 4;
   Type type = 5;
-  
+
   // We don't always know the group for a private reply in cases where groups were fully deleted after
   // receiving the message. Always prefer setting the [privateReplyGroupRecipientId] if available, falling back to
   // [unknownPrivateReply] only when it isn't.
