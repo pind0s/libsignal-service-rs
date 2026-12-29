@@ -12,7 +12,7 @@ use libsignal_protocol::{
     Aci, GenericSignedPreKey, IdentityKey, IdentityKeyPair, IdentityKeyStore,
     KeyPair, PrivateKey, PublicKey, ServiceIdKind, SignalProtocolError,
 };
-use libsignal_provisioning::encrypt_provision_message;
+use libsignal_provisioning::v1::encrypt_provision_message;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

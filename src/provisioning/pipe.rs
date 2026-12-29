@@ -6,7 +6,7 @@ use futures::{
     },
     prelude::*,
 };
-use libsignal_provisioning::RecvProvisionCiphertextState;
+use libsignal_provisioning::v1::RecvProvisionCiphertextState;
 use prost::Message;
 use rand::{CryptoRng, Rng};
 use url::Url;
@@ -143,7 +143,7 @@ fn read_step(
 mod tests {
     use std::assert_matches;
 
-    use libsignal_provisioning::encrypt_provision_message;
+    use libsignal_provisioning::v1::encrypt_provision_message;
 
     use super::*;
     use crate::proto::ProvisionEnvelope;

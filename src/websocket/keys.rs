@@ -329,7 +329,7 @@ fn into_bundle(
     let DevicePreKeyBundle {
         ec_signed_pre_key,
         ec_one_time_pre_key,
-        kem_one_time_pre_key,
+        kem_pre_key,
         registration_id,
     } = bundle;
     let EcSignedPreKey {
@@ -341,7 +341,7 @@ fn into_bundle(
         key_id: kem_key_id,
         public_key: kem_public_key,
         signature: kem_signature,
-    } = kem_one_time_pre_key.ok_or(INVALID)?;
+    } = kem_pre_key.ok_or(INVALID)?;
     let one_time = ec_one_time_pre_key
         .map(
             |EcPreKey { key_id, public_key }| -> Result<_, ServiceError> {
