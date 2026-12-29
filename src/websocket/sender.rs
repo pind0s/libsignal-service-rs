@@ -15,7 +15,7 @@ use crate::{
     proto::envelope,
     push_service::{self, ProofRequired},
     sender::{OutgoingPushMessage, OutgoingPushMessages, SendMessageResponse},
-    unidentified_access::UnidentifiedAccess,
+    unidentified_access::{Access, UnidentifiedAccess},
     utils::BASE64_RELAXED,
 };
 
@@ -64,24 +64,25 @@ impl<C: WebSocketType> SignalWebSocket<C> {
         access: &UnidentifiedAccess,
     ) -> Result<SendMessageResponse, ServiceError> {
         use send_message_response::Response;
+        use send_sealed_sender_message_request::Authorization;
 
+        let authorization = match access.access {
+            Access::Key(key) => {
+                Authorization::UnidentifiedAccessKey(key.to_vec())
+            },
+            Access::Unrestricted => Authorization::UnrestrictedAccess(()),
+        };
         let urgent = messages.urgent;
         let (destination, ephemeral, messages) = messages.into_parts()?;
         let response =
             MessagesAnonymousClient::new(self.grpc.unauthenticated())
-                .send_single_recipient_message(
-                    SendSealedSenderMessageRequest {
-                        destination: Some(destination.into()),
-                        ephemeral,
-                        urgent,
-                        messages: Some(messages),
-                        authorization: Some(
-                            send_sealed_sender_message_request::Authorization::UnidentifiedAccessKey(
-                                access.key.clone(),
-                            ),
-                        ),
-                    },
-                )
+                .send_single_recipient_message(SendSealedSenderMessageRequest {
+                    destination: Some(destination.into()),
+                    ephemeral,
+                    urgent,
+                    messages: Some(messages),
+                    authorization: Some(authorization),
+                })
                 .await?
                 .into_inner();
         match response.response {

@@ -2,14 +2,19 @@ use libsignal_protocol::Aci;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
+
 use crate::{
     content::ServiceError,
     push_service::response::{
         optional_json_or_unhandled, SignalServiceResponse,
     },
     push_service::AttachmentV2UploadAttributes,
+    unidentified_access::{Access, Reachability},
     utils::{serde_base64, serde_optional_base64},
-    websocket::{self, account::DeviceCapabilities, SignalWebSocket},
+    websocket::{
+        self, account::DeviceCapabilities, SignalWebSocket, WebSocketType,
+    },
 };
 
 /// A donation badge returned by the server on profile fetch.
@@ -62,7 +67,9 @@ pub struct SignalServiceProfile {
     pub phone_number_sharing: Option<Vec<u8>>,
 
     pub avatar: Option<String>,
-    pub unidentified_access: Option<String>,
+    /// The fingerprint of their access key.
+    #[serde(default, with = "serde_optional_base64")]
+    pub unidentified_access: Option<Vec<u8>>,
 
     #[serde(default)]
     pub unrestricted_unidentified_access: bool,
@@ -72,6 +79,15 @@ pub struct SignalServiceProfile {
     /// Donation badges the server reports for this profile.
     #[serde(default)]
     pub badges: Vec<Badge>,
+}
+
+impl SignalServiceProfile {
+    pub fn reachability(&self) -> Reachability {
+        Reachability {
+            unrestricted: self.unrestricted_unidentified_access,
+            key_fingerprint: self.unidentified_access.clone(),
+        }
+    }
 }
 
 /// The server replaces the whole profile with this. Only the badges stay if
@@ -97,11 +113,70 @@ pub(crate) struct SignalServiceProfileWrite {
     pub commitment: Vec<u8>,
 }
 
-impl SignalWebSocket<websocket::Identified> {
+impl SignalWebSocket<websocket::Unidentified> {
+    /// Fails with `ServiceError::Unauthorized` if they don't grant this access,
+    /// or have no account.
     pub async fn retrieve_profile_by_id(
         &mut self,
         address: Aci,
         profile_key: Option<zkgroup::profiles::ProfileKey>,
+        access: &Access,
+    ) -> Result<SignalServiceProfile, ServiceError> {
+        self.fetch_profile(address, profile_key, Some(access)).await
+    }
+
+    /// Needed to add someone to a group. Fails with
+    /// `ServiceError::Unauthorized` if they don't grant this access, or have no
+    /// account.
+    pub async fn retrieve_expiring_profile_key_credential<
+        R: rand::Rng + rand::CryptoRng,
+    >(
+        &mut self,
+        csprng: &mut R,
+        address: Aci,
+        profile_key: zkgroup::profiles::ProfileKey,
+        server_public_params: &zkgroup::ServerPublicParams,
+        access: &Access,
+    ) -> Result<zkgroup::profiles::ExpiringProfileKeyCredential, ServiceError>
+    {
+        self.fetch_credential(
+            csprng,
+            address,
+            profile_key,
+            server_public_params,
+            Some(access),
+        )
+        .await
+    }
+}
+
+impl<C: WebSocketType> SignalWebSocket<C> {
+    async fn get_profile<T: for<'de> Deserialize<'de>>(
+        &mut self,
+        path: String,
+        access: Option<&Access>,
+    ) -> Result<T, ServiceError> {
+        let mut request = self.http_request(Method::GET, path)?;
+        if let Some(access) = access {
+            request = request.header(
+                "Unidentified-Access-Key",
+                STANDARD.encode(access.key()),
+            );
+        }
+        request
+            .send()
+            .await?
+            .service_error_for_status()
+            .await?
+            .json()
+            .await
+    }
+
+    async fn fetch_profile(
+        &mut self,
+        address: Aci,
+        profile_key: Option<zkgroup::profiles::ProfileKey>,
+        access: Option<&Access>,
     ) -> Result<SignalServiceProfile, ServiceError> {
         let path = if let Some(key) = profile_key {
             let version =
@@ -113,24 +188,16 @@ impl SignalWebSocket<websocket::Identified> {
             format!("/v1/profile/{}", address.service_id_string())
         };
         // TODO: set locale to en_US
-        self.http_request(Method::GET, path)?
-            .send()
-            .await?
-            .service_error_for_status()
-            .await?
-            .json()
-            .await
+        self.get_profile(path, access).await
     }
 
-    /// Needed to add someone to a group.
-    pub async fn retrieve_expiring_profile_key_credential<
-        R: rand::Rng + rand::CryptoRng,
-    >(
+    async fn fetch_credential<R: rand::Rng + rand::CryptoRng>(
         &mut self,
         csprng: &mut R,
         address: Aci,
         profile_key: zkgroup::profiles::ProfileKey,
         server_public_params: &zkgroup::ServerPublicParams,
+        access: Option<&Access>,
     ) -> Result<zkgroup::profiles::ExpiringProfileKeyCredential, ServiceError>
     {
         #[derive(Deserialize)]
@@ -157,14 +224,7 @@ impl SignalWebSocket<websocket::Identified> {
             version,
             request
         );
-        let profile: CredentialProfile = self
-            .http_request(Method::GET, path)?
-            .send()
-            .await?
-            .service_error_for_status()
-            .await?
-            .json()
-            .await?;
+        let profile: CredentialProfile = self.get_profile(path, access).await?;
         let response =
             profile.credential.ok_or(ServiceError::InvalidFrame {
                 reason: "no profile key credential in the profile",
@@ -184,6 +244,37 @@ impl SignalWebSocket<websocket::Identified> {
             )?,
         )
     }
+}
+
+impl SignalWebSocket<websocket::Identified> {
+    pub async fn retrieve_profile_by_id(
+        &mut self,
+        address: Aci,
+        profile_key: Option<zkgroup::profiles::ProfileKey>,
+    ) -> Result<SignalServiceProfile, ServiceError> {
+        self.fetch_profile(address, profile_key, None).await
+    }
+
+    /// Needed to add someone to a group.
+    pub async fn retrieve_expiring_profile_key_credential<
+        R: rand::Rng + rand::CryptoRng,
+    >(
+        &mut self,
+        csprng: &mut R,
+        address: Aci,
+        profile_key: zkgroup::profiles::ProfileKey,
+        server_public_params: &zkgroup::ServerPublicParams,
+    ) -> Result<zkgroup::profiles::ExpiringProfileKeyCredential, ServiceError>
+    {
+        self.fetch_credential(
+            csprng,
+            address,
+            profile_key,
+            server_public_params,
+            None,
+        )
+        .await
+    }
 
     /// Returns how to upload the avatar, if there's a new one.
     ///
@@ -199,5 +290,63 @@ impl SignalWebSocket<websocket::Identified> {
             .service_error_for_status()
             .await?;
         optional_json_or_unhandled(response).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use async_tungstenite::tungstenite;
+    use futures::StreamExt;
+    use prost::Message;
+    use uuid::Uuid;
+    use zkgroup::profiles::ProfileKey;
+
+    use super::*;
+    use crate::{
+        proto::{
+            web_socket_message, WebSocketMessage, WebSocketResponseMessage,
+        },
+        websocket::tests::connect,
+    };
+
+    #[tokio::test]
+    async fn a_profile_is_asked_for_with_the_access_key_as_the_only_proof() {
+        let (mut ws, mut server) = connect().await;
+        let (aci, key) =
+            (Aci::from(Uuid::from_u128(1)), ProfileKey::create([5; 32]));
+        for (access, header) in [
+            (Access::Key([7; 16]), "BwcHBwcHBwcHBwcHBwcHBw=="),
+            (Access::Unrestricted, "AAAAAAAAAAAAAAAAAAAAAA=="),
+        ] {
+            let ask = ws.retrieve_profile_by_id(aci, Some(key), &access);
+            let refuse = async {
+                let frame = server.next().await.unwrap().unwrap().into_data();
+                let request =
+                    WebSocketMessage::decode(frame).unwrap().request.unwrap();
+                let refusal = WebSocketMessage {
+                    r#type: Some(web_socket_message::Type::Response.into()),
+                    response: Some(WebSocketResponseMessage {
+                        id: request.id,
+                        status: Some(401),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let frame = refusal.encode_to_vec().into();
+                server
+                    .send(tungstenite::Message::Binary(frame))
+                    .await
+                    .unwrap();
+                request
+            };
+            let (answer, request) = tokio::join!(ask, refuse);
+            assert_matches!(answer, Err(ServiceError::Unauthorized));
+            assert_eq!(
+                request.headers,
+                [format!("Unidentified-Access-Key:{header}")]
+            );
+        }
     }
 }

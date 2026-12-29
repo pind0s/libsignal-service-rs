@@ -77,6 +77,11 @@ impl<C: WebSocketType> SignalWebSocket<C> {
 }
 
 impl<C: WebSocketType> WebSocketRequestBuilder<'_, C> {
+    pub(crate) fn header(mut self, key: &str, value: impl AsRef<str>) -> Self {
+        self.message_builder = self.message_builder.header(key, value);
+        self
+    }
+
     pub(crate) fn registration_auth_header(
         mut self,
         phonenumber: libsignal_core::E164,

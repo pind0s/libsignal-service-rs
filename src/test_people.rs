@@ -148,7 +148,7 @@ impl Person {
     }
 
     /// What proves to others who sent a sealed envelope.
-    fn certificate(&self) -> SenderCertificate {
+    pub(crate) fn certificate(&self) -> SenderCertificate {
         let mut rng = rng();
         let server = KeyPair::generate(&mut rng);
         let server_certificate = ServerCertificate::new(

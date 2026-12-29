@@ -501,7 +501,7 @@ impl WebSocketResponseMessage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::assert_matches;
 
     use async_tungstenite::{
@@ -514,14 +514,20 @@ mod tests {
 
     use super::*;
 
-    type ServerSocket = WebSocketStream<TokioAdapter<TcpStream>>;
+    pub(crate) type ServerSocket = WebSocketStream<TokioAdapter<TcpStream>>;
 
-    async fn connect() -> (SignalWebSocket<Unidentified>, ServerSocket) {
+    pub(crate) async fn connect(
+    ) -> (SignalWebSocket<Unidentified>, ServerSocket) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let grpc =
             GrpcChannels::new(&SignalServers::Staging.into(), None, "test")
                 .unwrap();
+        connect_with(grpc).await
+    }
 
+    pub(crate) async fn connect_with<C: WebSocketType>(
+        grpc: GrpcChannels,
+    ) -> (SignalWebSocket<C>, ServerSocket) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let accept = async {

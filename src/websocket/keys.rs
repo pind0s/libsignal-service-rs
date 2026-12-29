@@ -13,7 +13,7 @@ use crate::{
         KyberPreKeyEntity, PreKeyEntity, PreKeyState, SignedPreKeyEntity,
     },
     push_service::response::SignalServiceResponse,
-    push_service::DEFAULT_DEVICE_ID,
+    unidentified_access::{Access, Reachability},
     utils::serde_base64,
     websocket::{self, SignalWebSocket},
 };
@@ -21,8 +21,11 @@ use crate::{
 use libsignal_net_grpc::proto::chat::{
     common::{EcPreKey, EcSignedPreKey, IdentityType, KemSignedPreKey},
     keys::{
-        get_pre_keys_response, keys_client::KeysClient, AccountPreKeyBundles,
-        DevicePreKeyBundle, GetPreKeyCountRequest, GetPreKeysRequest,
+        get_pre_keys_anonymous_request::Authorization,
+        get_pre_keys_anonymous_response, get_pre_keys_response,
+        keys_anonymous_client::KeysAnonymousClient, keys_client::KeysClient,
+        AccountPreKeyBundles, DevicePreKeyBundle, GetPreKeyCountRequest,
+        GetPreKeysAnonymousRequest, GetPreKeysRequest,
         SetEcSignedPreKeyRequest, SetKemLastResortPreKeyRequest,
         SetOneTimeEcPreKeysRequest, SetOneTimeKemSignedPreKeysRequest,
     },
@@ -34,6 +37,13 @@ use super::ServiceError;
 pub struct PreKeyStatus {
     pub count: u32,
     pub pq_count: u32,
+}
+
+/// What it takes to start sessions with someone.
+pub struct PreKeys {
+    /// One for each device, by its id.
+    pub bundles: Vec<PreKeyBundle>,
+    pub reachability: Reachability,
 }
 
 impl TryFrom<&'_ PreKeyRecord> for PreKeyEntity {
@@ -212,49 +222,24 @@ impl SignalWebSocket<websocket::Identified> {
         Ok(())
     }
 
-    pub async fn get_pre_key(
-        &mut self,
-        destination: &ServiceId,
-        device_id: DeviceId,
-    ) -> Result<PreKeyBundle, ServiceError> {
-        self.fetch_pre_keys(destination, Some(device_id))
-            .await?
-            .into_iter()
-            .next()
-            .ok_or(ServiceError::NotFoundError)
-    }
-
-    pub(crate) async fn get_pre_keys(
-        &mut self,
-        destination: &ServiceId,
-        device_id: DeviceId,
-    ) -> Result<Vec<PreKeyBundle>, ServiceError> {
-        let device_id = (device_id != *DEFAULT_DEVICE_ID).then_some(device_id);
-        self.fetch_pre_keys(destination, device_id).await
-    }
-
-    async fn fetch_pre_keys(
+    /// For all of someone's devices, or only one.
+    pub async fn get_pre_keys(
         &mut self,
         destination: &ServiceId,
         device_id: Option<DeviceId>,
-    ) -> Result<Vec<PreKeyBundle>, ServiceError> {
+    ) -> Result<PreKeys, ServiceError> {
+        use get_pre_keys_response::Response;
+
         let response = KeysClient::new(self.grpc.authenticated()?)
-            .get_pre_keys(GetPreKeysRequest {
-                target_identifier: Some((*destination).into()),
-                device_id: device_id.map(|d| u8::from(d).into()),
-            })
+            .get_pre_keys(pre_keys_request(destination, device_id))
             .await?
             .into_inner();
         match response.response {
-            Some(get_pre_keys_response::Response::PreKeys(bundles)) => {
-                into_bundles(bundles)
-            },
-            Some(get_pre_keys_response::Response::TargetNotFound(_)) => {
+            Some(Response::PreKeys(bundles)) => bundles.try_into(),
+            Some(Response::TargetNotFound(_)) => {
                 Err(ServiceError::NotFoundError)
             },
-            None => Err(ServiceError::InvalidFrame {
-                reason: "empty GetPreKeys response",
-            }),
+            None => Err(EMPTY_PRE_KEYS_RESPONSE),
         }
     }
 
@@ -294,28 +279,93 @@ impl SignalWebSocket<websocket::Identified> {
     }
 }
 
+impl SignalWebSocket<websocket::Unidentified> {
+    /// For all of someone's devices, or only one. Fails with
+    /// `ServiceError::Unauthorized` if they don't grant this access.
+    pub async fn get_pre_keys(
+        &mut self,
+        destination: &ServiceId,
+        device_id: Option<DeviceId>,
+        access: &Access,
+    ) -> Result<PreKeys, ServiceError> {
+        use get_pre_keys_anonymous_response::Response;
+
+        let authorization = match access {
+            Access::Key(key) => {
+                Authorization::UnidentifiedAccessKey(key.to_vec())
+            },
+            Access::Unrestricted => Authorization::UnrestrictedAccess(()),
+        };
+        let response = KeysAnonymousClient::new(self.grpc.unauthenticated())
+            .get_pre_keys(GetPreKeysAnonymousRequest {
+                request: Some(pre_keys_request(destination, device_id)),
+                authorization: Some(authorization),
+            })
+            .await?
+            .into_inner();
+        match response.response {
+            Some(Response::PreKeys(bundles)) => bundles.try_into(),
+            Some(Response::TargetNotFound(_)) => {
+                Err(ServiceError::NotFoundError)
+            },
+            Some(Response::FailedUnidentifiedAuthorization(_)) => {
+                Err(ServiceError::Unauthorized)
+            },
+            None => Err(EMPTY_PRE_KEYS_RESPONSE),
+        }
+    }
+}
+
+const EMPTY_PRE_KEYS_RESPONSE: ServiceError = ServiceError::InvalidFrame {
+    reason: "empty GetPreKeys response",
+};
+
+fn pre_keys_request(
+    destination: &ServiceId,
+    device_id: Option<DeviceId>,
+) -> GetPreKeysRequest {
+    GetPreKeysRequest {
+        target_identifier: Some((*destination).into()),
+        device_id: device_id.map(|d| u8::from(d).into()),
+    }
+}
+
 fn key_id(id: u32) -> Result<i32, ServiceError> {
     i32::try_from(id).map_err(|_| ServiceError::InvalidFrame {
         reason: "pre-key id out of range",
     })
 }
 
-fn into_bundles(
-    bundles: AccountPreKeyBundles,
-) -> Result<Vec<PreKeyBundle>, ServiceError> {
-    let AccountPreKeyBundles {
-        identity_key,
-        device_pre_keys,
-        unrestricted_unidentified_access: _,
-        unidentified_access_key_fingerprint: _,
-    } = bundles;
-    let identity = IdentityKey::decode(&identity_key)?;
-    let mut devices: Vec<_> = device_pre_keys.into_iter().collect();
-    devices.sort_by_key(|(id, _)| *id);
-    devices
-        .into_iter()
-        .map(|(device_id, bundle)| into_bundle(device_id, bundle, identity))
-        .collect()
+impl TryFrom<AccountPreKeyBundles> for PreKeys {
+    type Error = ServiceError;
+
+    fn try_from(bundles: AccountPreKeyBundles) -> Result<Self, ServiceError> {
+        let AccountPreKeyBundles {
+            identity_key,
+            device_pre_keys,
+            unrestricted_unidentified_access,
+            unidentified_access_key_fingerprint,
+        } = bundles;
+        let identity = IdentityKey::decode(&identity_key)?;
+        let mut devices: Vec<_> = device_pre_keys.into_iter().collect();
+        if devices.is_empty() {
+            return Err(ServiceError::NotFoundError);
+        }
+        devices.sort_by_key(|(id, _)| *id);
+        Ok(Self {
+            bundles: devices
+                .into_iter()
+                .map(|(device_id, bundle)| {
+                    into_bundle(device_id, bundle, identity)
+                })
+                .collect::<Result<_, _>>()?,
+            reachability: Reachability {
+                unrestricted: unrestricted_unidentified_access,
+                key_fingerprint: Some(unidentified_access_key_fingerprint)
+                    .filter(|fingerprint| !fingerprint.is_empty()),
+            },
+        })
+    }
 }
 
 fn into_bundle(

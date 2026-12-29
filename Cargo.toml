@@ -99,6 +99,7 @@ tokio = { version = "1.0", features = [
   "test-util",
 ] }
 clap = { version = "4.4", features = ["derive"] }
+h2 = "0.4"
 prost-types = "0.14"
 flate2 = "1"
 tempfile = "3"

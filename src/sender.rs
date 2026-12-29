@@ -4,8 +4,8 @@ use chrono::prelude::*;
 use libsignal_core::{curve::CurveError, InvalidDeviceId};
 use libsignal_protocol::{
     Aci, ContentHint, DecryptionErrorMessage, DeviceId, IdentityKey,
-    IdentityKeyPair, PlaintextContent, Pni, ProtocolStore, SenderCertificate,
-    SenderKeyStore, ServiceId, SignalProtocolError,
+    IdentityKeyPair, PlaintextContent, Pni, ProtocolStore, SenderKeyStore,
+    ServiceId, SignalProtocolError,
 };
 use prost::Message;
 use rand::{rng, CryptoRng, Rng};
@@ -27,9 +27,9 @@ use crate::{
     push_service::*,
     service_address::ServiceIdExt,
     session_store::SessionStoreExt,
-    unidentified_access::UnidentifiedAccess,
+    unidentified_access::{Reachability, UnidentifiedAccess},
     utils::{serde_device_id, serde_service_id},
-    websocket::{self, SignalWebSocket},
+    websocket::{self, keys::PreKeys, SignalWebSocket},
 };
 
 pub use crate::proto::ContactDetails;
@@ -112,8 +112,11 @@ pub type SendMessageResult = Result<SentMessage, MessageSenderError>;
 pub struct SentMessage {
     pub recipient: ServiceId,
     pub used_identity_key: IdentityKey,
+    /// False if the access that was given got refused.
     pub unidentified: bool,
     pub needs_sync: bool,
+    /// What the server said of it, if it was asked for the recipient's keys.
+    pub reachability: Option<Reachability>,
 }
 
 #[derive(Clone)]
@@ -624,6 +627,7 @@ where
             );
         }
 
+        let mut reachability = None;
         for _ in 0..4u8 {
             let Some(EncryptedMessages {
                 messages,
@@ -631,7 +635,8 @@ where
             }) = self
                 .create_encrypted_messages(
                     &recipient,
-                    unidentified_access.map(|x| &x.certificate),
+                    &mut unidentified_access,
+                    &mut reachability,
                     message,
                 )
                 .await?
@@ -671,6 +676,7 @@ where
                         used_identity_key,
                         unidentified: unidentified_access.is_some(),
                         needs_sync,
+                        reachability,
                     });
                 },
                 Err(ServiceError::Unauthorized)
@@ -699,13 +705,17 @@ where
                             "creating session with missing device {}",
                             missing_device_id
                         );
-                        let pre_key = self
-                            .identified_ws
-                            .get_pre_key(&recipient, *missing_device_id)
+                        let pre_keys = self
+                            .get_pre_keys(
+                                &recipient,
+                                Some(*missing_device_id),
+                                &mut unidentified_access,
+                            )
                             .await?;
+                        reachability = Some(pre_keys.reachability);
 
                         self.cipher
-                            .start_sessions(&recipient, &[pre_key])
+                            .start_sessions(&recipient, &pre_keys.bundles)
                             .await
                             .map_err(|e| {
                                 error!("failed to create session: {}", e);
@@ -908,16 +918,41 @@ where
         })
     }
 
+    /// Asks without our login if there's access for that. If it's refused,
+    /// `access` becomes None, so that the message goes out with the login too.
+    async fn get_pre_keys(
+        &mut self,
+        recipient: &ServiceId,
+        device_id: Option<DeviceId>,
+        access: &mut Option<&UnidentifiedAccess>,
+    ) -> Result<PreKeys, ServiceError> {
+        if let Some(UnidentifiedAccess {
+            access: granted, ..
+        }) = access
+        {
+            match self
+                .unidentified_ws
+                .get_pre_keys(recipient, device_id, granted)
+                .await
+            {
+                Err(ServiceError::Unauthorized) => *access = None,
+                answer => return answer,
+            }
+        }
+        self.identified_ws.get_pre_keys(recipient, device_id).await
+    }
+
     // Equivalent with `getEncryptedMessages`
     #[tracing::instrument(
         level = "trace",
-        skip(self, unidentified_access, message),
+        skip(self, unidentified_access, reachability, message),
         fields(unidentified_access = unidentified_access.is_some(), recipient = recipient.service_id_string()),
     )]
     async fn create_encrypted_messages(
         &mut self,
         recipient: &ServiceId,
-        unidentified_access: Option<&SenderCertificate>,
+        unidentified_access: &mut Option<&UnidentifiedAccess>,
+        reachability: &mut Option<Reachability>,
         message: &OutgoingMessage,
     ) -> Result<Option<EncryptedMessages>, MessageSenderError> {
         let main_address = recipient.to_protocol_address(*DEFAULT_DEVICE_ID);
@@ -934,8 +969,7 @@ where
             info!("establishing new sessions with {}", main_address.name());
             // The answer has the keys of all their devices.
             let pre_keys = match self
-                .identified_ws
-                .get_pre_keys(recipient, *DEFAULT_DEVICE_ID)
+                .get_pre_keys(recipient, None, unidentified_access)
                 .await
             {
                 Ok(pre_keys) => pre_keys,
@@ -946,7 +980,10 @@ where
                 },
                 Err(e) => return Err(e.into()),
             };
-            self.cipher.start_sessions(recipient, &pre_keys).await?;
+            *reachability = Some(pre_keys.reachability);
+            self.cipher
+                .start_sessions(recipient, &pre_keys.bundles)
+                .await?;
         }
 
         let mut devices = self.usable_sub_devices(recipient).await?;
@@ -964,7 +1001,7 @@ where
                 .cipher
                 .encrypt(
                     &recipient.to_protocol_address(device_id),
-                    unidentified_access,
+                    unidentified_access.map(|access| &access.certificate),
                     message,
                     &mut rng(),
                 )
@@ -1056,7 +1093,287 @@ pub fn sent_transcript<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use bytes::Bytes;
+    use libsignal_net_grpc::proto::chat::{
+        common::{EcSignedPreKey, KemSignedPreKey},
+        errors::FailedUnidentifiedAuthorization,
+        keys::{
+            get_pre_keys_anonymous_response, get_pre_keys_response,
+            AccountPreKeyBundles, DevicePreKeyBundle,
+            GetPreKeysAnonymousResponse, GetPreKeysResponse,
+        },
+        messages::{
+            send_message_authenticated_sender_response, send_message_response,
+            SendMessageAuthenticatedSenderResponse, SendMessageResponse,
+        },
+    };
+    use libsignal_protocol::IdentityKeyStore;
+    use tokio::{net::TcpListener, task::LocalSet};
+    use tonic::codegen::http::{HeaderMap, HeaderValue, Response};
+
     use super::*;
+    use crate::{
+        configuration::{ServiceConfiguration, SignalServers},
+        grpc::GrpcChannels,
+        test_people::Person,
+        unidentified_access::Access,
+        websocket::tests::connect_with,
+    };
+
+    const KEYS: (&str, bool) = ("GetPreKeys", false);
+    const KEYS_WITH_LOGIN: (&str, bool) = ("GetPreKeys", true);
+    const SEND: (&str, bool) = ("SendSingleRecipientMessage", false);
+    const SEND_WITH_LOGIN: (&str, bool) = ("SendMessage", true);
+
+    /// Signal's server as far as sending to one person needs it.
+    struct Server {
+        /// Whose keys it gives out.
+        keys: AccountPreKeyBundles,
+        /// The calls that it takes the access key for.
+        opens: Vec<&'static str>,
+        /// The calls so far, and whether each had our login.
+        calls: RefCell<Vec<(String, bool)>>,
+    }
+
+    impl Server {
+        fn of(person: &Person, opens: &[&'static str]) -> Self {
+            let bundle = &person.bundle;
+            let device = DevicePreKeyBundle {
+                ec_signed_pre_key: Some(EcSignedPreKey {
+                    key_id: u32::from(bundle.signed_pre_key_id().unwrap())
+                        as i32,
+                    public_key: bundle
+                        .signed_pre_key_public()
+                        .unwrap()
+                        .serialize()
+                        .to_vec(),
+                    signature: bundle
+                        .signed_pre_key_signature()
+                        .unwrap()
+                        .to_vec(),
+                }),
+                ec_one_time_pre_key: None,
+                kem_pre_key: Some(KemSignedPreKey {
+                    key_id: u32::from(bundle.kyber_pre_key_id().unwrap())
+                        as i32,
+                    public_key: bundle
+                        .kyber_pre_key_public()
+                        .unwrap()
+                        .serialize()
+                        .to_vec(),
+                    signature: bundle
+                        .kyber_pre_key_signature()
+                        .unwrap()
+                        .to_vec(),
+                }),
+                registration_id: bundle.registration_id().unwrap(),
+            };
+            let identity = bundle.identity_key().unwrap();
+            Self {
+                keys: AccountPreKeyBundles {
+                    identity_key: identity.serialize().to_vec(),
+                    device_pre_keys: [(1, device)].into(),
+                    unrestricted_unidentified_access: true,
+                    unidentified_access_key_fingerprint: Vec::new(),
+                },
+                opens: opens.to_vec(),
+                calls: RefCell::default(),
+            }
+        }
+
+        fn answer(&self, call: &str, with_login: bool) -> Vec<u8> {
+            self.calls.borrow_mut().push((call.to_owned(), with_login));
+            let refused = FailedUnidentifiedAuthorization::default;
+            let opens = self.opens.contains(&call);
+            match (call, with_login) {
+                KEYS => {
+                    use get_pre_keys_anonymous_response::Response;
+                    let response = if opens {
+                        Response::PreKeys(self.keys.clone())
+                    } else {
+                        Response::FailedUnidentifiedAuthorization(refused())
+                    };
+                    let response = Some(response);
+                    GetPreKeysAnonymousResponse { response }.encode_to_vec()
+                },
+                KEYS_WITH_LOGIN => {
+                    use get_pre_keys_response::Response;
+                    let response = Some(Response::PreKeys(self.keys.clone()));
+                    GetPreKeysResponse { response }.encode_to_vec()
+                },
+                SEND => {
+                    use send_message_response::Response;
+                    let response = if opens {
+                        Response::Success(())
+                    } else {
+                        Response::FailedUnidentifiedAuthorization(refused())
+                    };
+                    let response = Some(response);
+                    SendMessageResponse { response }.encode_to_vec()
+                },
+                SEND_WITH_LOGIN => {
+                    use send_message_authenticated_sender_response::Response;
+                    let response = Some(Response::Success(()));
+                    SendMessageAuthenticatedSenderResponse { response }
+                        .encode_to_vec()
+                },
+                call => panic!("unexpected call: {call:?}"),
+            }
+        }
+
+        async fn run(self: Rc<Self>, listener: TcpListener) {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let server = self.clone();
+                tokio::task::spawn_local(async move {
+                    let mut calls =
+                        h2::server::handshake(stream).await.unwrap();
+                    while let Some(Ok((request, mut respond))) =
+                        calls.accept().await
+                    {
+                        let with_login =
+                            request.headers().contains_key("authorization");
+                        let call = request.uri().path().rsplit('/').next();
+                        let answer = server.answer(call.unwrap(), with_login);
+                        let mut frame = vec![0];
+                        frame.extend((answer.len() as u32).to_be_bytes());
+                        frame.extend(answer);
+                        let head = Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let mut body =
+                            respond.send_response(head, false).unwrap();
+                        body.send_data(Bytes::from(frame), false).unwrap();
+                        let done = HeaderValue::from_static("0");
+                        body.send_trailers(HeaderMap::from_iter([(
+                            "grpc-status".parse().unwrap(),
+                            done,
+                        )]))
+                        .unwrap();
+                    }
+                });
+            }
+        }
+    }
+
+    /// Send Bob, whom we have no session with, a message, and then another.
+    /// Returns how the first went and which calls it took, and the calls for
+    /// the second.
+    async fn write_to_bob(
+        access: Option<Access>,
+        opens: &[&'static str],
+    ) -> (SentMessage, Vec<(String, bool)>, Vec<(String, bool)>) {
+        let (alice, bob) = (Person::new().await, Person::new().await);
+        let server = Rc::new(Server::of(&bob, opens));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = ServiceConfiguration::from(SignalServers::Staging);
+        cfg.grpc_url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::task::spawn_local(server.clone().run(listener));
+
+        let service = PushService::new(SignalServers::Staging, None, "test");
+        let login = HttpAuth {
+            username: "us".into(),
+            password: "secret".into(),
+        };
+        let channels = |login| GrpcChannels::new(&cfg, login, "test").unwrap();
+        let (identified_ws, _server) =
+            connect_with(channels(Some(&login))).await;
+        let (unidentified_ws, _server) = connect_with(channels(None)).await;
+        let identity = alice.store.get_identity_key_pair().await.unwrap();
+        let mut sender = MessageSender::new(
+            identified_ws,
+            unidentified_ws,
+            service,
+            alice.cipher.clone(),
+            alice.store.clone(),
+            Aci::try_from(alice.service_id()).unwrap(),
+            Pni::from(Uuid::from_u128(1)),
+            identity,
+            None,
+            *DEFAULT_DEVICE_ID,
+        );
+
+        let access = access.map(|access| UnidentifiedAccess {
+            access,
+            certificate: alice.certificate(),
+        });
+        let mut send = async || {
+            let content = ContentBody::from(crate::proto::DataMessage {
+                body: Some("hello".into()),
+                ..Default::default()
+            });
+            let sent = sender
+                .send_content(
+                    &bob.service_id(),
+                    access.as_ref(),
+                    &content.into_proto(),
+                    1,
+                    false,
+                )
+                .await
+                .unwrap();
+            (sent, server.calls.take())
+        };
+        let (sent, calls) = send().await;
+        (sent, calls, send().await.1)
+    }
+
+    fn named(calls: &[(&str, bool)]) -> Vec<(String, bool)> {
+        calls
+            .iter()
+            .map(|(call, with_login)| (call.to_string(), *with_login))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn keys_and_messages_go_without_our_login_until_that_is_refused() {
+        let key = Access::Key([7; 16]);
+        let all = ["GetPreKeys", "SendSingleRecipientMessage"];
+        for (access, opens, unidentified, first, second) in [
+            (Some(key), &all[..], true, &[KEYS, SEND][..], &[SEND][..]),
+            (
+                Some(Access::Unrestricted),
+                &all,
+                true,
+                &[KEYS, SEND],
+                &[SEND],
+            ),
+            // Once the keys are refused, the message isn't even tried so.
+            (
+                Some(key),
+                &[],
+                false,
+                &[KEYS, KEYS_WITH_LOGIN, SEND_WITH_LOGIN],
+                &[SEND, SEND_WITH_LOGIN],
+            ),
+            (
+                Some(key),
+                &all[..1],
+                false,
+                &[KEYS, SEND, SEND_WITH_LOGIN],
+                &[SEND, SEND_WITH_LOGIN],
+            ),
+            (
+                None,
+                &all,
+                false,
+                &[KEYS_WITH_LOGIN, SEND_WITH_LOGIN],
+                &[SEND_WITH_LOGIN],
+            ),
+        ] {
+            let write = write_to_bob(access, opens);
+            let (sent, calls, more) = LocalSet::new().run_until(write).await;
+            assert_eq!(sent.unidentified, unidentified);
+            assert!(sent.reachability.unwrap().unrestricted);
+            assert_eq!(calls, named(first), "{access:?} opens {opens:?}");
+            assert_eq!(more, named(second), "{access:?} opens {opens:?}");
+        }
+    }
 
     fn sent() -> SendMessageResult {
         let identity = IdentityKeyPair::generate(&mut rng());
@@ -1065,6 +1382,7 @@ mod tests {
             used_identity_key: *identity.identity_key(),
             unidentified: true,
             needs_sync: false,
+            reachability: None,
         })
     }
 
