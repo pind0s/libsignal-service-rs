@@ -87,7 +87,7 @@ pub trait CredentialsCache {
     ) -> Result<(), CredentialsCacheError>;
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct InMemoryCredentialsCache {
     map: HashMap<u64, AuthCredentialWithPniResponse>,
 }
