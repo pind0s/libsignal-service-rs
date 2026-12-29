@@ -114,6 +114,9 @@ pub enum ServiceError {
     #[error(transparent)]
     GroupsV2DecryptionError(#[from] GroupDecodingError),
 
+    #[error("something else answered instead of Signal's storage server")]
+    NotFromSignal,
+
     #[error("not a member of the group")]
     NotAGroupMember,
 

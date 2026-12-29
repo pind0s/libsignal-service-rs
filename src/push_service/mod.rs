@@ -96,6 +96,25 @@ error_mapper! {
         LOCKED => GroupEnded,
 }
 
+#[async_trait::async_trait]
+pub(crate) trait StorageRequestExt {
+    async fn send_to_storage(self) -> Result<reqwest::Response, ServiceError>;
+}
+
+#[async_trait::async_trait]
+impl StorageRequestExt for RequestBuilder {
+    /// The cloud in front of the storage server has answered 403 by itself before, which isn't about the group. As in
+    /// Signal's apps, only an answer with the server's own header counts.
+    async fn send_to_storage(self) -> Result<reqwest::Response, ServiceError> {
+        let response = self.send().await?;
+        let is_from_signal =
+            response.headers().contains_key("x-signal-timestamp");
+        (is_from_signal || response.status().is_server_error())
+            .ok_or(ServiceError::NotFromSignal)?;
+        Ok(response)
+    }
+}
+
 /// From the `Content-Range` of a part of a group's log, as in `versions 0-63/80`.
 fn next_log_revision(range: &str) -> Option<u32> {
     let (_first, rest) = range.strip_prefix("versions ")?.split_once('-')?;
@@ -289,7 +308,7 @@ impl PushService {
         )?
         .protobuf(group)
         .map_err(|_| ServiceError::GroupsV2Error)?
-        .send()
+        .send_to_storage()
         .await?
         .service_error_for_status_with(group_change_errors)
         .await?
@@ -320,7 +339,7 @@ impl PushService {
         )?
         .protobuf(actions)
         .map_err(|_| ServiceError::GroupsV2Error)?
-        .send()
+        .send_to_storage()
         .await?
         .service_error_for_status_with(group_change_errors)
         .await?
@@ -337,7 +356,7 @@ impl PushService {
             Endpoint::storage("/v1/groups/"),
             HttpAuthOverride::Identified(credentials),
         )?
-        .send()
+        .send_to_storage()
         .await?
         .service_error_for_status_with(get_group_errors)
         .await?
@@ -365,7 +384,7 @@ impl PushService {
             )?
             // The server insists on it.
             .header("Cached-Send-Endorsements", "0")
-            .send()
+            .send_to_storage()
             .await?
             .service_error_for_status_with(get_group_errors)
             .await?;
@@ -394,7 +413,7 @@ impl PushService {
             Endpoint::storage("/v2/groups/joined_at_version"),
             HttpAuthOverride::Identified(credentials),
         )?
-        .send()
+        .send_to_storage()
         .await?
         .service_error_for_status_with(get_group_errors)
         .await?
@@ -415,7 +434,7 @@ impl PushService {
             )),
             HttpAuthOverride::Identified(credentials),
         )?
-        .send()
+        .send_to_storage()
         .await?
         .service_error_for_status_with(group_link_errors)
         .await?
@@ -432,7 +451,7 @@ impl PushService {
             Endpoint::storage("/v1/groups/avatar/form"),
             HttpAuthOverride::Identified(credentials),
         )?
-        .send()
+        .send_to_storage()
         .await?
         .service_error_for_status_with(group_change_errors)
         .await?
@@ -564,6 +583,43 @@ mod tests {
         let url = answering_server(answer.to_owned()).await;
         let answer = service.client.put(&url).send().await.unwrap();
         assert_eq!(answer.status(), StatusCode::PERMANENT_REDIRECT);
+    }
+
+    #[tokio::test]
+    async fn only_signal_itself_says_who_is_in_a_group() {
+        let service =
+            super::PushService::new(SignalServers::Staging, None, "test");
+        let answer = async |status: &str, header: &str| {
+            let url = answering_server(format!(
+                "HTTP/1.1 {status}\r\n{header}content-length: 0\r\n\r\n"
+            ))
+            .await;
+            let response = service.client.get(url).send_to_storage().await?;
+            response
+                .service_error_for_status_with(get_group_errors)
+                .await
+                .map(drop)
+        };
+        let signal = "x-signal-timestamp: 1\r\n";
+        assert_matches!(
+            answer("403 Forbidden", signal).await,
+            Err(ServiceError::NotAGroupMember)
+        );
+        assert_matches!(
+            answer("404 Not Found", signal).await,
+            Err(ServiceError::NotFoundError)
+        );
+        assert_matches!(answer("200 OK", signal).await, Ok(()));
+        for status in ["403 Forbidden", "404 Not Found", "200 OK"] {
+            assert_matches!(
+                answer(status, "").await,
+                Err(ServiceError::NotFromSignal)
+            );
+        }
+        assert_matches!(
+            answer("502 Bad Gateway", "").await,
+            Err(ServiceError::UnhandledResponseCode { .. })
+        );
     }
 
     #[tokio::test]

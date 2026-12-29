@@ -45,10 +45,10 @@ use crate::proto::{
     StorageRecord, WriteOperation,
 };
 use crate::push_service::protobuf::ProtobufResponseExt;
-use crate::push_service::SignalServiceResponse;
 use crate::push_service::{
     HttpAuth, HttpAuthOverride, PushService, ServiceError,
 };
+use crate::push_service::{SignalServiceResponse, StorageRequestExt};
 
 const IV_LEN: usize = 12;
 const ITEM_KEY_INFO_PREFIX: &[u8] = b"20240801_SIGNAL_STORAGE_SERVICE_ITEM_";
@@ -143,7 +143,7 @@ impl StorageService {
                 Endpoint::storage("/v1/storage/manifest"),
                 HttpAuthOverride::Identified(self.credentials.clone()),
             )?
-            .send()
+            .send_to_storage()
             .await?
             .service_error_for_status()
             .await?
@@ -167,7 +167,7 @@ impl StorageService {
                 )),
                 HttpAuthOverride::Identified(self.credentials.clone()),
             )?
-            .send()
+            .send_to_storage()
             .await?
             .service_error_for_status()
             .await?;
@@ -205,7 +205,7 @@ impl StorageService {
             )?
             .header("Content-Type", "application/x-protobuf")
             .body(buf)
-            .send()
+            .send_to_storage()
             .await?
             .service_error_for_status()
             .await?
@@ -258,7 +258,7 @@ impl StorageService {
             )?
             .header("Content-Type", "application/x-protobuf")
             .body(operation.encode_to_vec())
-            .send()
+            .send_to_storage()
             .await?;
         (response.status() != StatusCode::CONFLICT)
             .ok_or(StorageServiceError::Conflict)?;
