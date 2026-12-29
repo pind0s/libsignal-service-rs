@@ -116,10 +116,12 @@ impl StorageRequestExt for RequestBuilder {
 }
 
 /// From the `Content-Range` of a part of a group's log, as in `versions 0-63/80`.
-fn next_log_revision(range: &str) -> Option<u32> {
+/// None if it doesn't get past `from`, or reading the log would never end.
+fn next_log_revision(range: &str, from: u32) -> Option<u32> {
     let (_first, rest) = range.strip_prefix("versions ")?.split_once('-')?;
     let (last, _newest) = rest.split_once('/')?;
-    last.parse::<u32>().ok()?.checked_add(1)
+    let next = last.parse::<u32>().ok()?.checked_add(1)?;
+    (next > from).then_some(next)
 }
 
 #[derive(Clone)]
@@ -392,9 +394,9 @@ impl PushService {
         {
             let next = response
                 .header("content-range")
-                .and_then(next_log_revision)
+                .and_then(|range| next_log_revision(range, from_revision))
                 .ok_or(ServiceError::InvalidFrame {
-                    reason: "part of a group log without its range",
+                    reason: "part of a group log without a range that goes on",
                 })?;
             Some(next)
         } else {
@@ -694,7 +696,9 @@ mod tests {
 
     #[test]
     fn the_next_page_of_a_group_log_follows_the_last_revision() {
-        assert_eq!(next_log_revision("versions 0-63/80"), Some(64));
-        assert_eq!(next_log_revision("bytes 0-63/80"), None);
+        assert_eq!(next_log_revision("versions 0-63/80", 0), Some(64));
+        assert_eq!(next_log_revision("versions 63-63/80", 63), Some(64));
+        assert_eq!(next_log_revision("versions 0-63/80", 64), None);
+        assert_eq!(next_log_revision("bytes 0-63/80", 0), None);
     }
 }
