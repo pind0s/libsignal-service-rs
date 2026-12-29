@@ -11,7 +11,7 @@ use crate::{
 
 use libsignal_core::DeviceId;
 use protobuf::ProtobufResponseExt;
-use reqwest::{Method, RequestBuilder, StatusCode};
+use reqwest::{redirect, Method, RequestBuilder, StatusCode};
 use reqwest_websocket::Upgrade;
 use serde::{Deserialize, Serialize};
 use tracing::{debug_span, Instrument};
@@ -155,6 +155,10 @@ fn client_builder(
         .connect_timeout(Duration::from_secs(10))
         .user_agent(user_agent)
         .http1_only()
+        // Signal's servers don't redirect, and plain HTTP would be one way to.
+        .redirect(redirect::Policy::custom(|attempt| {
+            attempt.error("a redirect, which Signal's servers don't send")
+        }))
         // Less than the 30 s after which Signal's storage service closes an idle connection.
         .pool_idle_timeout(Duration::from_secs(20))
         .retry(retry)
@@ -499,6 +503,7 @@ mod tests {
     use crate::configuration::SignalServers;
     use crate::proto::WebSocketResponseMessage;
     use bytes::{Buf, Bytes};
+    use futures::FutureExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -517,6 +522,48 @@ mod tests {
             }
         });
         url
+    }
+
+    /// The address of a server that answers everything with `answer`.
+    async fn answering_server(answer: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_never_followed() {
+        let elsewhere = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service =
+            super::PushService::new(SignalServers::Staging, None, "test");
+        for status in ["301 Moved", "302 Found", "307 Temporary Redirect"] {
+            let url = answering_server(format!(
+                "HTTP/1.1 {status}\r\nlocation: http://{}\r\n\
+                 content-length: 0\r\n\r\n",
+                elsewhere.local_addr().unwrap()
+            ))
+            .await;
+            for client in [&service.client, &service.upload_client] {
+                let error = client.get(&url).send().await.unwrap_err();
+                assert!(error.is_redirect(), "{error:?}");
+            }
+        }
+        assert!(elsewhere.accept().now_or_never().is_none());
+
+        // How CDN 2 says how much of an upload it has.
+        let answer = "HTTP/1.1 308 Resume Incomplete\r\nrange: bytes=0-9\r\n\
+                      content-length: 0\r\n\r\n";
+        let url = answering_server(answer.to_owned()).await;
+        let answer = service.client.put(&url).send().await.unwrap();
+        assert_eq!(answer.status(), StatusCode::PERMANENT_REDIRECT);
     }
 
     #[tokio::test]

@@ -324,8 +324,10 @@ impl PushService {
     ) -> Result<Url, ServiceError> {
         let mut request = self.request(
             Method::POST,
-            Endpoint::Absolute(
-                attachment_upload_form.signed_upload_location.clone(),
+            // As Signal-Android, which also keeps to the CDN's own host.
+            Endpoint::cdn_url(
+                attachment_upload_form.cdn,
+                &attachment_upload_form.signed_upload_location,
             ),
             HttpAuthOverride::Unidentified,
         )?;
@@ -681,6 +683,7 @@ mod tests {
 
     const STEP: usize = 4 * 1024 * 1024;
     const LENGTH: usize = 8 * STEP;
+        push_service::client_builder,
 
     /// A server that takes in little ahead of what it reads.
     fn listen() -> TcpListener {
@@ -748,6 +751,37 @@ mod tests {
     #[tokio::test]
     async fn an_archive_goes_on_where_its_download_broke_off() {
         let service = PushService::new(SignalServers::Staging, None, "test");
+    #[tokio::test]
+    async fn an_upload_starts_at_the_cdn_wherever_the_server_says() {
+        // Plays a proxy, which nothing gets past.
+        let listener = listen();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let mut service =
+            PushService::new(SignalServers::Staging, None, "test");
+        service.client = client_builder(&service.cfg, "test")
+            .proxy(reqwest::Proxy::all(proxy).unwrap())
+            .build()
+            .unwrap();
+        let form = AttachmentUploadForm {
+            cdn: 2,
+            key: String::new(),
+            headers: HashMap::new(),
+            signed_upload_location: "http://127.0.0.1:9/upload"
+                .parse()
+                .unwrap(),
+        };
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let length = socket.read(&mut request).await.unwrap();
+            String::from_utf8_lossy(&request[..length]).into_owned()
+        };
+        let start = service.get_attachment_resumable_upload_url(&form);
+        let (result, request) = tokio::join!(start, serve);
+        result.unwrap_err();
+        assert!(request.starts_with("CONNECT cdn2-staging.signal.org:443 "));
+    }
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("archive");
         let download = async |answer: &str, limit| {
